@@ -1,0 +1,10 @@
+# 构建产物（更新靠重新编译，不入库）
+FF14Dlss/bin/
+FF14Dlss/obj/
+# 参考源码克隆（体积大，仅本地分析用）
+ref/
+# VS/临时
+.vs/
+*.user
+*.suo
+Thumbs.db
