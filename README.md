@@ -36,10 +36,17 @@ Copy-Item FF14Dlss\FF14Dlss.json FF14Dlss\bin\Release\FF14Dlss.json -Force
 
 输出：`FF14Dlss\bin\Release\FF14Dlss.dll` + `FF14Dlss.json` + `FF14Dlss.deps.json`。0 错误 0 警告。
 
-## 加载
+## 加载（橙月：手动添加本地 DLL 路径）
 
-已把 `FF14Dlss\bin\Release` 注册进 Dalamud 的 dev 插件加载目录（`dalamudConfig.json` 的 `DevPluginLoadLocations`，原文件备份为 `dalamudConfig.json.ff14dlss.bak`）。
+编译产物已固定部署到纯英文路径（避免中文路径问题）：
 
+```
+F:\ffxiv\FF14Dlss\FF14Dlss.dll
+```
+
+`build-and-deploy.ps1` 每次会把最新 DLL 刷新到这个目录，路径永远不变，所以橙月里的设置只需填一次：
+
+- 在橙月的 Dalamud 设置 → 开发插件/本地插件 → 添加本地 DLL 路径，填上面那个路径。
 - 启动游戏（卫月注入）后，`/xlplugins` → Dev Plugins 里勾选 **FF14 DLSS Controller**。
 - 建议勾选该 dev 插件的 **Start on Boot**（开机自动加载）和 **Automatic Reloading**（文件变化自动重载）——这样你重新编译后不用手动重载。
 - 也可用 `/xldev` 打开开发者菜单管理。
@@ -58,8 +65,8 @@ Copy-Item FF14Dlss\FF14Dlss.json FF14Dlss\bin\Release\FF14Dlss.json -Force
 ```powershell
 # 首次：已在 FF14DLSSPlugin 目录 git init 并提交 v1.0
 git pull                       # 拉取新版本源码
-.\build-and-deploy.ps1         # 重新编译刷新 DLL
-# 游戏内 dev 插件重载，或重启游戏
+.\build-and-deploy.ps1         # 重新编译并把 DLL 刷新到 F:\ffxiv\FF14Dlss\
+# 橙月本地 DLL 路径不变，游戏内重载 dev 插件或重启即可
 ```
 
 推送到自己的远端：
