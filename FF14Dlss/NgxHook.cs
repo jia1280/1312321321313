@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Dalamud.Game.Config;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
 
@@ -15,7 +16,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
-    public const string Build = "v2.2";
+    public const string Build = "v2.3";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -33,6 +34,7 @@ public sealed class NgxHook : IDisposable
     private readonly Configuration config;
     private readonly IPluginLog log;
     private readonly IGameInteropProvider interop;
+    private readonly IGameConfig gameConfig;
 
     private readonly List<Delegate> detours = new();
     private readonly List<IDisposable> hooks = new();
@@ -54,17 +56,38 @@ public sealed class NgxHook : IDisposable
     public string Diagnostics =>
         $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetUI={setUiHits} 函数hook={hookedFuncs.Count}\n" +
         $"OutW命中={outWHits} SubW命中={subWHits} 动态={dynHits} Width读取={widthReadHits} 改写={overwritten}\n" +
-        $"全分辨率={fullW}x{fullH} 改写 {lastPrev}->{lastNew}\n" +
+        $"NGX缓存分辨率={fullW}x{fullH} 真实分辨率={(TryGetTrueFullRes(out var tw, out var th) ? $"{tw}x{th}" : "读不到")} 改写 {lastPrev}->{lastNew}\n" +
         $"查询: {string.Join(", ", System.Linq.Enumerable.Take(queried.Keys, 18))}";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => hookedFuncs.Count > 0;
 
-    public NgxHook(Configuration config, IPluginLog log, IGameInteropProvider interop)
+    public NgxHook(Configuration config, IPluginLog log, IGameInteropProvider interop, IGameConfig gameConfig)
     {
         this.config = config;
         this.log = log;
         this.interop = interop;
+        this.gameConfig = gameConfig;
+    }
+
+    /// <summary>
+    /// 从游戏配置读真实全屏分辨率（不受 DLSS 动态缩放影响）。
+    /// 这是关键：NGX 参数里的 Width 在渲染时已被改成缩放后的值(1485)，不能当基准。
+    /// </summary>
+    private bool TryGetTrueFullRes(out uint w, out uint h)
+    {
+        w = 0; h = 0;
+        try
+        {
+            if (gameConfig.TryGet(SystemConfigOption.ScreenWidth, out uint sw) &&
+                gameConfig.TryGet(SystemConfigOption.ScreenHeight, out uint sh) && sw > 0 && sh > 0)
+            { w = sw; h = sh; return true; }
+            if (gameConfig.TryGet(SystemConfigOption.FullScreenWidth, out uint fw) &&
+                gameConfig.TryGet(SystemConfigOption.FullScreenHeight, out uint fh) && fw > 0 && fh > 0)
+            { w = fw; h = fh; return true; }
+        }
+        catch { }
+        return false;
     }
 
     public void TryInstall()
@@ -249,7 +272,14 @@ public sealed class NgxHook : IDisposable
             if (isDynamic && (isOutW || isOutH)) Interlocked.Increment(ref dynHits);
             if (!isOutW && !isOutH) return ret;
 
+            // 关键修复：优先用游戏配置的真实全屏分辨率（NGX 的 Width 已被动态缩放污染）
             uint fw = fullW, fh = fullH;
+            if (!TryGetTrueFullRes(out var trueW, out var trueH))
+            {
+                // 回退：取 NGX 缓存与当前值的最大者（当前值至少不会被缩得更小）
+                if (outVal > fw && (isOutW ? true : false)) fw = outVal;
+            }
+            else { fw = trueW; fh = trueH; }
             if (fw == 0 || fh == 0) return ret;
             var pct = config.Preset.ScalePercent(config.CustomScalePercent);
             uint prev = outVal;

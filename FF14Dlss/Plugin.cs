@@ -14,6 +14,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider Interop { get; private set; } = null!;
+    [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
 
     private const string CommandName = "/dlss";
 
@@ -26,7 +27,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
 
-        Hook = new NgxHook(Configuration, Log, Interop);
+        Hook = new NgxHook(Configuration, Log, Interop, GameConfig);
         mainWindow = new MainWindow(this);
         WindowSystem.AddWindow(mainWindow);
 
