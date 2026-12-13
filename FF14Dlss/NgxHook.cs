@@ -7,32 +7,24 @@ using Dalamud.Plugin.Services;
 namespace FF14Dlss;
 
 /// <summary>
-/// hook 游戏进程内实际加载的 NGX 实现，接管 DLSS 渲染比例。
-/// 新版 DLSS(3.7+/4) 用 subrect 参数体系：
-///   全分辨率：游戏 SetUI("Width"/"Height") 写入
-///   渲染分辨率：游戏 GetUI("DLSS.Render.Subrect.Dimensions.Width"/".Height") 读取
-/// 我们捕获写入的全分辨率，改写读取的渲染尺寸 = 全分辨率 * 档位比例。
+/// hook 游戏进程内实际加载的 NGX 实现，逐行复刻 DLSSTweaks 的 GetUI/SetI 逻辑接管 DLSS 渲染比例。
+/// hook 所有导出 NGX 的模块、所有参数对象虚表，每个 detour 闭包捕获自己的 Original（不共享，避免串台）。
+/// 全分辨率从任一对象读到 Width/Height>0 时缓存，改写 OutWidth/OutHeight 用该缓存。
 /// 零 DLSSTweaks 依赖。
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
-    public const string Build = "v1.9";
+    public const string Build = "v2.0";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NgxParamOutDelegate(nint outParameters);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int EvaluateFeatureDelegate(nint ctx, nint handle, nint parameters, nint callback);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int ParameterGetUIDelegate(nint parameter, nint name, out uint outValue);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void ParameterSetIDelegate(nint parameter, nint name, int value);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void ParameterSetUIDelegate(nint parameter, nint name, uint value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NgxParamOutDelegate(nint outParameters);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int EvaluateFeatureDelegate(nint ctx, nint handle, nint parameters, nint callback);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int ParameterGetUIDelegate(nint parameter, nint name, out uint outValue);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void ParameterSetIDelegate(nint parameter, nint name, int value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void ParameterSetUIDelegate(nint parameter, nint name, uint value);
 
-    // vftable 槽位（NGX 稳定 ABI）
     private const int VtableIndex_SetI = 3;
     private const int VtableIndex_SetUI = 4;
     private const int VtableIndex_GetUI = 12;
@@ -46,34 +38,28 @@ public sealed class NgxHook : IDisposable
 
     private readonly List<Delegate> detours = new();
     private readonly List<IDisposable> hooks = new();
+    private readonly HashSet<nint> hookedVtables = new();
     private readonly object installLock = new();
     private bool coreScanned, disposed;
     private readonly List<string> scannedModules = new();
 
-    // 捕获的全分辨率（游戏 SetUI 写入）
+    // 全局缓存：全分辨率（任一参数对象读到 Width>0 时更新）
     private uint fullW, fullH;
-
-    // GetUI 原始委托（只有一个虚表）
-    private ParameterGetUIDelegate? GetUIOriginal;
 
     // 诊断
     private int evalHits, getUiHits, setUiHits, setIHits, overwritten;
-    private int renderWHits, renderHHits, batchedWHits, outWHits, dynHits;
-    private uint lastRenderWOrig, lastRenderWNew, lastFullW, lastFullH, setOutWNew;
-    private int lastRet;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> widthNames = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> setUiNames = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> allQueriedNames = new();
+    private int outWHits, dynHits, widthReadHits;
+    private uint lastPrev, lastNew;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> queried = new();
 
     public string Diagnostics =>
-        $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetUI={setUiHits} SetI={setIHits}\n" +
-        $"渲染W命中={renderWHits} 渲染H命中={renderHHits} BatchedW={batchedWHits} OutW={outWHits} 已改写={overwritten}\n" +
-        $"实时全分辨率(GetUI Width)={lastFullW}x{lastFullH} 缓存全分辨率={fullW}x{fullH}\n" +
-        $"改写 {lastRenderWOrig}->{lastRenderWNew} ret={lastRet}\n" +
-        $"查询参数: {string.Join(", ", System.Linq.Enumerable.Take(allQueriedNames.Keys, 20))}";
+        $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetUI={setUiHits} 虚表={hookedVtables.Count}\n" +
+        $"OutW命中={outWHits} 动态={dynHits} Width读取={widthReadHits} 改写={overwritten}\n" +
+        $"全分辨率缓存={fullW}x{fullH} 改写 {lastPrev}->{lastNew}\n" +
+        $"查询: {string.Join(", ", System.Linq.Enumerable.Take(queried.Keys, 18))}";
 
     public string Status { get; private set; } = "未安装";
-    public bool IsActive => renderWHits > 0 || outWHits > 0;
+    public bool IsActive => hookedVtables.Count > 0;
 
     public NgxHook(Configuration config, IPluginLog log, IGameInteropProvider interop)
     {
@@ -87,11 +73,7 @@ public sealed class NgxHook : IDisposable
         if (disposed) return;
         lock (installLock)
         {
-            if (!coreScanned)
-            {
-                coreScanned = true;
-                ScanAndHook();
-            }
+            if (!coreScanned) { coreScanned = true; ScanAndHook(); }
         }
     }
 
@@ -99,231 +81,191 @@ public sealed class NgxHook : IDisposable
     {
         try
         {
-            var candidates = new List<(nint h, string name)>();
+            var candidates = new List<nint>();
             foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
             {
                 var h = m.BaseAddress;
                 if (GetProcAddress(h, "NVSDK_NGX_D3D11_EvaluateFeature") != 0 ||
-                    GetProcAddress(h, "NVSDK_NGX_D3D11_AllocateParameters") != 0 ||
                     GetProcAddress(h, "NVSDK_NGX_D3D11_GetParameters") != 0 ||
-                    GetProcAddress(h, "NVSDK_NGX_D3D11_GetCapabilityParameters") != 0)
-                    candidates.Add((h, m.ModuleName));
+                    GetProcAddress(h, "NVSDK_NGX_D3D11_AllocateParameters") != 0)
+                {
+                    candidates.Add(h);
+                    scannedModules.Add(m.ModuleName);
+                }
             }
-            if (candidates.Count == 0)
+            if (candidates.Count == 0) { Status = $"[{Build}] 未发现 NGX 导出"; return; }
+            foreach (var h in candidates)
             {
-                Status = $"[{Build}] 未发现 NGX 导出";
-                return;
-            }
-            foreach (var (h, name) in candidates)
-            {
-                scannedModules.Add(name);
-                HookEvalExport(h);
-                HookParamExport(h, "NVSDK_NGX_D3D11_AllocateParameters");
-                HookParamExport(h, "NVSDK_NGX_D3D11_GetParameters");
-                HookParamExport(h, "NVSDK_NGX_D3D11_GetCapabilityParameters");
+                HookEval(h);
+                HookOut(h, "NVSDK_NGX_D3D11_AllocateParameters");
+                HookOut(h, "NVSDK_NGX_D3D11_GetParameters");
+                HookOut(h, "NVSDK_NGX_D3D11_GetCapabilityParameters");
             }
             Status = $"[{Build}] 已挂钩，等待参数对象";
             log.Information($"[FF14Dlss {Build}] 模块: {string.Join(", ", scannedModules)}");
         }
-        catch (Exception ex)
-        {
-            Status = $"[{Build}] 扫描失败: {ex.Message}";
-            log.Error(ex, "[FF14Dlss] 扫描失败");
-        }
+        catch (Exception ex) { Status = $"[{Build}] 扫描失败: {ex.Message}"; log.Error(ex, "[FF14Dlss] 扫描失败"); }
     }
 
-    private void HookEvalExport(nint mod)
+    private void HookEval(nint mod)
     {
         var addr = GetProcAddress(mod, "NVSDK_NGX_D3D11_EvaluateFeature");
         if (addr == 0) return;
         try
         {
-            EvaluateFeatureDelegate? original = null;
-            EvaluateFeatureDelegate d = (ctx, handle, parameters, callback) =>
+            EvaluateFeatureDelegate? orig = null;
+            EvaluateFeatureDelegate d = (ctx, handle, parameters, cb) =>
             {
                 Interlocked.Increment(ref evalHits);
-                if (parameters != 0) TryHookParameters(parameters);
-                return original!(ctx, handle, parameters, callback);
+                if (parameters != 0) TryHookVtable(parameters);
+                return orig!(ctx, handle, parameters, cb);
             };
             detours.Add(d);
             var hook = interop.HookFromAddress<EvaluateFeatureDelegate>(addr, d);
-            original = hook.Original;
+            orig = hook.Original;
             hook.Enable();
             hooks.Add(hook);
         }
         catch (Exception ex) { log.Debug($"[FF14Dlss] Eval hook 失败: {ex.Message}"); }
     }
 
-    private void HookParamExport(nint mod, string export)
+    private void HookOut(nint mod, string export)
     {
         var addr = GetProcAddress(mod, export);
         if (addr == 0) return;
         try
         {
-            NgxParamOutDelegate? original = null;
+            NgxParamOutDelegate? orig = null;
             NgxParamOutDelegate d = (outParams) =>
             {
-                var r = original!(outParams);
-                if (outParams != 0)
-                {
-                    var p = Marshal.ReadIntPtr(outParams);
-                    if (p != 0) TryHookParameters(p);
-                }
+                var r = orig!(outParams);
+                if (outParams != 0) { var p = Marshal.ReadIntPtr(outParams); if (p != 0) TryHookVtable(p); }
                 return r;
             };
             detours.Add(d);
             var hook = interop.HookFromAddress<NgxParamOutDelegate>(addr, d);
-            original = hook.Original;
+            orig = hook.Original;
             hook.Enable();
             hooks.Add(hook);
         }
         catch (Exception ex) { log.Debug($"[FF14Dlss] {export} hook 失败: {ex.Message}"); }
     }
 
-    private void TryHookParameters(nint parameters)
+    private void TryHookVtable(nint parameters)
     {
         lock (installLock)
         {
-            if (parameters == nint.Zero) return;
             unsafe
             {
                 var vtbl = *(nint**)parameters;
                 if (vtbl == null) return;
-                if (GetUIOriginal != null) return; // 已 hook
-                var setIPtr = vtbl[VtableIndex_SetI];
-                var setUiPtr = vtbl[VtableIndex_SetUI];
-                var getUiPtr = vtbl[VtableIndex_GetUI];
-                if (setIPtr == nint.Zero || getUiPtr == nint.Zero) return;
+                if (hookedVtables.Contains((nint)vtbl)) return;
+                var setI = vtbl[VtableIndex_SetI];
+                var setUI = vtbl[VtableIndex_SetUI];
+                var getUI = vtbl[VtableIndex_GetUI];
+                if (setI == nint.Zero || getUI == nint.Zero) return;
                 try
                 {
-                    // SetI: PerfQualityValue
-                    ParameterSetIDelegate? setOrig = null;
-                    ParameterSetIDelegate setD = (p, name, value) =>
+                    // SetI 闭包
+                    ParameterSetIDelegate? setIOrig = null;
+                    ParameterSetIDelegate setID = (p, name, value) =>
                     {
-                        var skey = ReadName(name) ?? "";
+                        var key = ReadName(name) ?? "";
                         if (config.Enabled && config.ForcePerfQuality &&
-                            skey.Equals("PerfQualityValue", StringComparison.OrdinalIgnoreCase))
+                            key.Equals("PerfQualityValue", StringComparison.OrdinalIgnoreCase))
                             value = config.Preset.ToNgxQuality();
-                        setOrig!(p, name, value);
+                        setIOrig!(p, name, value);
                     };
-                    detours.Add(setD);
-                    var setHook = interop.HookFromAddress<ParameterSetIDelegate>(setIPtr, setD);
-                    setOrig = setHook.Original;
-                    setHook.Enable();
-                    hooks.Add(setHook);
+                    detours.Add(setID);
+                    var setIHook = interop.HookFromAddress<ParameterSetIDelegate>(setI, setID);
+                    setIOrig = setIHook.Original;
+                    setIHook.Enable();
+                    hooks.Add(setIHook);
 
-                    // SetUI: 捕获全分辨率 Width/Height
-                    if (setUiPtr != nint.Zero)
+                    // SetUI 闭包：捕获全分辨率（取最大值），记录写入参数
+                    if (setUI != nint.Zero)
                     {
                         ParameterSetUIDelegate? setUIOrig = null;
                         ParameterSetUIDelegate setUID = (p, name, value) =>
                         {
                             Interlocked.Increment(ref setUiHits);
                             var key = ReadName(name) ?? "";
-                            bool isWidthKey = key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0;
-                            bool isHeightKey = key.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0;
-                            if (isWidthKey || isHeightKey)
-                                setUiNames.TryAdd($"{key}={value}", 1);
-
-                            // 全分辨率：取最大值锁定，防止被渲染分辨率(1485/835)覆盖基准
                             if (key.Equals("Width", StringComparison.OrdinalIgnoreCase) && value > fullW)
                                 Interlocked.Exchange(ref fullW, value);
                             else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase) && value > fullH)
                                 Interlocked.Exchange(ref fullH, value);
-
-                            // v1.8: 不再改写 SetUI 写入值 —— 那会导致渲染纹理尺寸与 DLSS 读取区域不匹配，
-                            // 表现为“左上角被放大/闪烁”。只在 GetUI 读取端改写（DLSSTweaks 验证过的路子）。
                             setUIOrig!(p, name, value);
                         };
                         detours.Add(setUID);
-                        var setUIHook = interop.HookFromAddress<ParameterSetUIDelegate>(setUiPtr, setUID);
+                        var setUIHook = interop.HookFromAddress<ParameterSetUIDelegate>(setUI, setUID);
                         setUIOrig = setUIHook.Original;
                         setUIHook.Enable();
                         hooks.Add(setUIHook);
                     }
 
-                    // GetUI: 改写渲染分辨率
-                    var getHook = interop.HookFromAddress<ParameterGetUIDelegate>(getUiPtr, GetUIDetour);
-                    GetUIOriginal = getHook.Original;
-                    getHook.Enable();
-                    hooks.Add(getHook);
+                    // GetUI 闭包：每个虚表独立 original
+                    ParameterGetUIDelegate? getUIOrig = null;
+                    ParameterGetUIDelegate getUID = (nint p, nint name, out uint outVal) =>
+                    {
+                        Interlocked.Increment(ref getUiHits);
+                        var key = ReadName(name) ?? "";
+                        if (getUiHits <= 3000 && !string.IsNullOrEmpty(key))
+                            queried.TryAdd(key, 1);
 
-                    Status = $"[{Build}] 运行中：已接管 NGX 参数虚表";
-                    log.Information($"[FF14Dlss {Build}] 参数虚表已接管");
+                        var ret = getUIOrig!(p, name, out outVal);
+
+                        // 任一对象读到 Width/Height > 0，更新全分辨率缓存
+                        if (key.Equals("Width", StringComparison.OrdinalIgnoreCase) && outVal > 0)
+                        { Interlocked.Exchange(ref fullW, outVal); Interlocked.Increment(ref widthReadHits); }
+                        else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase) && outVal > 0)
+                            Interlocked.Exchange(ref fullH, outVal);
+
+                        if (ret != 1 || !config.Enabled) return ret; // Success=1
+
+                        bool isDynamic = key.StartsWith("DLSS.Get.Dynamic", StringComparison.OrdinalIgnoreCase);
+                        bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase) ||
+                            (config.LockDynamicRange && isDynamic &&
+                             (key.Equals("DLSS.Get.Dynamic.Max.Render.Width", StringComparison.OrdinalIgnoreCase) ||
+                              key.Equals("DLSS.Get.Dynamic.Min.Render.Width", StringComparison.OrdinalIgnoreCase)));
+                        bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase) ||
+                            (config.LockDynamicRange && isDynamic &&
+                             (key.Equals("DLSS.Get.Dynamic.Max.Render.Height", StringComparison.OrdinalIgnoreCase) ||
+                              key.Equals("DLSS.Get.Dynamic.Min.Render.Height", StringComparison.OrdinalIgnoreCase)));
+                        if (key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase)) Interlocked.Increment(ref outWHits);
+                        if (isDynamic && (isOutW || isOutH)) Interlocked.Increment(ref dynHits);
+                        if (!isOutW && !isOutH) return ret;
+
+                        uint fw = fullW, fh = fullH;
+                        if (fw == 0 || fh == 0) return ret;
+                        var pct = config.Preset.ScalePercent(config.CustomScalePercent);
+                        uint prev = outVal;
+                        if (isOutW) outVal = (uint)Math.Round(fw * pct / 100.0);
+                        else outVal = (uint)Math.Round(fh * pct / 100.0);
+                        if (isDynamic)
+                        {
+                            bool isMin = key.IndexOf(".Min.", StringComparison.OrdinalIgnoreCase) >= 0;
+                            if (isMin && outVal > 0) outVal -= 1;
+                        }
+                        if (outVal != prev) Interlocked.Increment(ref overwritten);
+                        lastPrev = prev; lastNew = outVal;
+                        return ret;
+                    };
+                    detours.Add(getUID);
+                    var getUIHook = interop.HookFromAddress<ParameterGetUIDelegate>(getUI, getUID);
+                    getUIOrig = getUIHook.Original;
+                    getUIHook.Enable();
+                    hooks.Add(getUIHook);
+
+                    hookedVtables.Add((nint)vtbl);
+                    Status = $"[{Build}] 运行中：已接管 {hookedVtables.Count} 个虚表";
+                    log.Information($"[FF14Dlss {Build}] 接管虚表 #{hookedVtables.Count}");
                 }
                 catch (Exception ex)
                 {
-                    Status = $"[{Build}] hook 虚表失败: {ex.Message}";
                     log.Error(ex, "[FF14Dlss] hook 虚表失败");
                 }
             }
         }
-    }
-
-    private int GetUIDetour(nint parameter, nint name, out uint outValue)
-    {
-        Interlocked.Increment(ref getUiHits);
-        var key = ReadName(name) ?? "";
-
-        // 诊断：记录所有被查询的参数名（前若干次），看这游戏到底向 NGX 要什么
-        if (getUiHits <= 3000 && !string.IsNullOrEmpty(key))
-            allQueriedNames.TryAdd($"{key}={0}", 1);
-
-        var ret = GetUIOriginal!(parameter, name, out outValue);
-        if (ret != 1) return ret; // NVSDK_NGX_Result_Success
-
-        // ===== 逐行复刻 DLSSTweaks 的 GetUI 逻辑 =====
-        // isDynamicRes: 名字以 "DLSS.Get.Dynamic" 开头
-        bool isDynamic = key.StartsWith("DLSS.Get.Dynamic", StringComparison.OrdinalIgnoreCase);
-        const string dynW = "DLSS.Get.Dynamic.Max.Render.Width";
-        const string dynH = "DLSS.Get.Dynamic.Max.Render.Height";
-        const string dynMinW = "DLSS.Get.Dynamic.Min.Render.Width";
-        const string dynMinH = "DLSS.Get.Dynamic.Min.Render.Height";
-
-        // isOutWidth = "OutWidth" 或 (动态 && max/min width)
-        bool isOutWidth = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase) ||
-            (config.LockDynamicRange && isDynamic &&
-             (key.Equals(dynW, StringComparison.OrdinalIgnoreCase) ||
-              key.Equals(dynMinW, StringComparison.OrdinalIgnoreCase)));
-        bool isOutHeight = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase) ||
-            (config.LockDynamicRange && isDynamic &&
-             (key.Equals(dynH, StringComparison.OrdinalIgnoreCase) ||
-              key.Equals(dynMinH, StringComparison.OrdinalIgnoreCase)));
-
-        if (key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase)) outWHits++;
-        if (isDynamic && isOutWidth) dynHits++;
-        if (!config.Enabled) return ret;
-        if (!isOutWidth && !isOutHeight) return ret;
-
-        var prev = outValue;
-        // 关键：全分辨率实时从 NGX 的 Width/Height 读（DLSSTweaks 原样）
-        GetUIOriginal(parameter, ptrWidth, out var targetW);
-        GetUIOriginal(parameter, ptrHeight, out var targetH);
-        lastFullW = targetW; lastFullH = targetH;
-        if (targetW == 0 || targetH == 0) return ret;
-
-        var pct = config.Preset.ScalePercent(config.CustomScalePercent);
-        uint renderW = (uint)Math.Round(targetW * pct / 100.0);
-        uint renderH = (uint)Math.Round(targetH * pct / 100.0);
-
-        if (isOutWidth) outValue = renderW;
-        else if (isOutHeight) outValue = renderH;
-
-        // 动态最小值留 -1 偏移（DLSSTweaks dynamicResolutionMinOffset=-1）
-        if (isDynamic)
-        {
-            bool isMin = key.Equals(dynMinW, StringComparison.OrdinalIgnoreCase) ||
-                         key.Equals(dynMinH, StringComparison.OrdinalIgnoreCase);
-            if (isMin && outValue > 0)
-                outValue -= 1;
-        }
-
-        if (outValue != prev) Interlocked.Increment(ref overwritten);
-        lastRenderWOrig = prev; lastRenderWNew = outValue; lastRet = ret;
-
-        if (config.VerboseLog)
-            log.Debug($"[FF14Dlss] {key} {prev}->{outValue} full={targetW}x{targetH} pct={pct}");
-        return ret;
     }
 
     private static string? ReadName(nint name)
