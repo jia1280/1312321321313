@@ -14,7 +14,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxDynamicLock : IDisposable
 {
-    public const string Build = "dyn2";
+    public const string Build = "dyn3";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -22,8 +22,10 @@ public sealed class NgxDynamicLock : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NgxParamOut(nint outParams);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int EvalDelegate(nint ctx, nint handle, nint parameters, nint cb);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetUIDelegate(nint p, nint name, out uint outVal);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void ParameterSetUIDelegate(nint p, nint name, uint val);
 
     private const int VtableIndex_GetUI = 12;
+    private const int VtableIndex_SetUI = 4;
 
     private readonly Configuration config;
     private readonly IGameConfig gameConfig;
@@ -33,19 +35,22 @@ public sealed class NgxDynamicLock : IDisposable
     private readonly List<Delegate> detours = new();
     private readonly List<IDisposable> hooks = new();
     private readonly HashSet<nint> hookedGetUi = new();
+    private readonly HashSet<nint> hookedSetUi = new();
     private readonly object installLock = new();
     private bool scanned, disposed;
 
-    private int getUiHits, subWHits, outWHits, dynOverwritten;
-    private uint lastDynIn, lastDynOut;
-    private string lastName = "";
+    private int getUiHits, setUiHits, subWHits, outWHits, setWritten;
+    private uint lastDynIn, lastDynOut, lastReadVal;
+    private string lastName = "", lastReadKey = "";
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> queried = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> writtenNames = new();
 
     public string Diagnostics =>
-        $"[NGX {Build}] GetUI={getUiHits} SubW命中={subWHits} OutW命中={outWHits} 改写={dynOverwritten} 函数={hookedGetUi.Count}\n" +
-        $"最后: {lastName} {lastDynIn}->{lastDynOut}\n" +
+        $"[NGX {Build}] SetUI={setUiHits} GetUI={getUiHits} SubW={subWHits} OutW={outWHits} 写入改写={setWritten}\n" +
+        $"最后写入: {lastName} {lastDynIn}->{lastDynOut}\n" +
+        $"读回: {lastReadKey} = {lastReadVal}\n" +
         $"真实分辨率: {(TryGetFullRes(out var tw, out var th) ? $"{tw}x{th}" : "读不到")}\n" +
-        $"查询到的参数: {string.Join(", ", System.Linq.Enumerable.Take(queried.Keys, 10))}";
+        $"写入过的参数: {string.Join(", ", System.Linq.Enumerable.Take(writtenNames.Keys, 8))}";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => hookedGetUi.Count > 0 && (subWHits > 0 || outWHits > 0);
@@ -149,6 +154,57 @@ public sealed class NgxDynamicLock : IDisposable
             {
                 var vtbl = *(nint**)parameters;
                 if (vtbl == null) return;
+
+                // ===== 1) SetUI：写入端。把游戏写入的渲染尺寸直接改成目标值，
+                //     这样 DLSS 存储的尺寸就是目标值，读写一致，不会只取一部分画面放大。=====
+                var setUi = vtbl[VtableIndex_SetUI];
+                if (setUi != nint.Zero && !hookedSetUi.Contains(setUi))
+                {
+                    try
+                    {
+                        ParameterSetUIDelegate? sOrig = null;
+                        ParameterSetUIDelegate sd = (nint p, nint name, uint val) =>
+                        {
+                            Interlocked.Increment(ref setUiHits);
+                            var key = Marshal.PtrToStringAnsi(name) ?? "";
+                            if (setUiHits <= 4000 && !string.IsNullOrEmpty(key))
+                                writtenNames.TryAdd($"{key}", 1);
+
+                            bool isSubW = key.Equals("DLSS.Render.Subrect.Dimensions.Width", StringComparison.OrdinalIgnoreCase);
+                            bool isSubH = key.Equals("DLSS.Render.Subrect.Dimensions.Height", StringComparison.OrdinalIgnoreCase);
+                            bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
+                            bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
+
+                            if (config.Enabled && (isSubW || isSubH || isOutW || isOutH) &&
+                                TryGetFullRes(out var fw, out var fh))
+                            {
+                                var pct = config.Preset.ScalePercent(config.CustomScalePercent);
+                                bool isWidth = isSubW || isOutW;
+                                uint target = (uint)Math.Round((isWidth ? fw : fh) * pct / 100.0);
+                                // 只改“接近全分辨率”的写入值，避免把已经缩过的值再缩一次
+                                uint full = isWidth ? fw : fh;
+                                if (target > 0 && val >= full * 7 / 10)
+                                {
+                                    if (isSubW) Interlocked.Increment(ref subWHits);
+                                    if (isOutW) Interlocked.Increment(ref outWHits);
+                                    lastDynIn = val; lastDynOut = target; lastName = key;
+                                    if (val != target) Interlocked.Increment(ref setWritten);
+                                    val = target;
+                                }
+                            }
+                            sOrig!(p, name, val);
+                        };
+                        detours.Add(sd);
+                        var sHook = interop.HookFromAddress<ParameterSetUIDelegate>(setUi, sd);
+                        sOrig = sHook.Original;
+                        sHook.Enable();
+                        hooks.Add(sHook);
+                        hookedSetUi.Add(setUi);
+                    }
+                    catch (Exception ex) { log.Debug($"[FF14Dlss] SetUI hook 失败: {ex.Message}"); }
+                }
+
+                // ===== 2) GetUI：只做诊断，不再改写（避免读写不一致）=====
                 var getUi = vtbl[VtableIndex_GetUI];
                 if (getUi == nint.Zero || hookedGetUi.Contains(getUi)) return;
                 try
@@ -160,33 +216,13 @@ public sealed class NgxDynamicLock : IDisposable
                         var key = Marshal.PtrToStringAnsi(name) ?? "";
                         if (getUiHits <= 4000 && !string.IsNullOrEmpty(key))
                             queried.TryAdd(key, 1);
-
                         var ret = orig!(p, name, out outVal);
-                        if (!config.Enabled || ret != 1) return ret;
-
-                        // 反汇编证据：游戏用 SetUI/GetUI 的 DLSS.Render.Subrect.Dimensions.* 控制渲染尺寸，
-                        // 不用 DLSS.Get.Dynamic.*（实测命中0）。所以锁 subrect 尺寸。
-                        bool isSubW = key.Equals("DLSS.Render.Subrect.Dimensions.Width", StringComparison.OrdinalIgnoreCase);
-                        bool isSubH = key.Equals("DLSS.Render.Subrect.Dimensions.Height", StringComparison.OrdinalIgnoreCase);
-                        // 兼容老式 OutWidth
-                        bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
-                        bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
-                        if (!isSubW && !isSubH && !isOutW && !isOutH) return ret;
-
-                        // 基准必须是真实屏幕分辨率（IGameConfig），不能用被 DRS 污染的值
-                        if (!TryGetFullRes(out var fw, out var fh)) return ret;
-                        var pct = config.Preset.ScalePercent(config.CustomScalePercent);
-                        bool isWidth = isSubW || isOutW;
-                        uint target = (uint)Math.Round((isWidth ? fw : fh) * pct / 100.0);
-                        if (target == 0) return ret;
-
-                        if (isSubW) Interlocked.Increment(ref subWHits);
-                        if (isOutW) Interlocked.Increment(ref outWHits);
-                        lastDynIn = outVal; lastDynOut = target; lastName = key;
-                        if (outVal != target) Interlocked.Increment(ref dynOverwritten);
-                        outVal = target;
-                        if (config.VerboseLog && outVal != lastDynIn)
-                            log.Debug($"[FF14Dlss] {key} {lastDynIn}->{target} (full {fw}x{fh} {pct}%)");
+                        // 记录读回的 subrect，用于验证 SetUI 是否真的生效
+                        if (key.Equals("DLSS.Render.Subrect.Dimensions.Width", StringComparison.OrdinalIgnoreCase) ||
+                            key.Equals("DLSS.Render.Subrect.Dimensions.Height", StringComparison.OrdinalIgnoreCase))
+                        {
+                            lastReadKey = key; lastReadVal = outVal;
+                        }
                         return ret;
                     };
                     detours.Add(d);
