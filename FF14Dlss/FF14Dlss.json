@@ -5,5 +5,11 @@
   "Description": "纯独立实现，直接挂钩 NVIDIA NGX 标准接口接管渲染比例。不依赖 DLSSTweaksConfig、dlsstweaks.ini 或 winmm.dll。换任何版本 nvngx_dlss.dll 均可用。命令 /dlss 打开设置。",
   "RepoUrl": "https://github.com/YG-FF14/FF14Dlss",
   "Tags": [ "dlss", "graphics", "performance" ],
-  "CategoryTags": [ "graphics" ]
+  "CategoryTags": [ "graphics" ],
+  "InternalName": "FF14Dlss",
+  "AssemblyVersion": "1.0.0.0",
+  "DalamudApiLevel": 15,
+  "ApplicableVersion": "any",
+  "Testing": false,
+  "IsTestingExclusive": false
 }
