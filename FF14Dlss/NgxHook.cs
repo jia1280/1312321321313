@@ -42,6 +42,9 @@ public sealed class NgxHook : IDisposable
     private readonly Configuration config;
     private readonly IPluginLog log;
     private readonly IGameInteropProvider interop;
+    // 缓存 NGX 参数名的 ANSI 指针（只分配一次，避免高频回调里反复 pin）
+    private readonly nint ptrWidth = Marshal.StringToHGlobalAnsi("Width");
+    private readonly nint ptrHeight = Marshal.StringToHGlobalAnsi("Height");
 
     // 保活所有 delegate 和 hook
     private readonly List<Delegate> detours = new();
@@ -208,7 +211,10 @@ public sealed class NgxHook : IDisposable
                     setIHook = interop.HookFromAddress<ParameterSetIDelegate>(setIPtr, (p, name, value) =>
                     {
                         Interlocked.Increment(ref setIHits);
-                        if (config.Enabled && config.ForcePerfQuality && NameEquals(name, Name_PerfQuality))
+                        // 同样的字符串匹配，统一时序/方式
+                        string? skey = null;
+                        if (name != nint.Zero) { try { skey = Marshal.PtrToStringAnsi(name); } catch { } }
+                        if (config.Enabled && config.ForcePerfQuality && skey == "PerfQualityValue")
                             value = config.Preset.ToNgxQuality();
                         setIHook!.Original(p, name, value);
                     });
@@ -231,20 +237,28 @@ public sealed class NgxHook : IDisposable
     private int GetUIDetour(nint parameter, nint name, out uint outValue)
     {
         var n = Interlocked.Increment(ref getUiHits);
-        // 低频采样参数名（只采前 4000 次，覆盖初始化阶段，之后零开销）
-        if (n <= 4000 && name != nint.Zero)
+
+        // 关键修复：和采样用完全相同的方式、在调用原函数【之前】读取参数名。
+        // 之前用逐字节 NameEquals 且在原函数之后调用，导致 OutW 命中恒为 0。
+        string? key = null;
+        if (name != nint.Zero)
         {
-            try { seenNames.TryAdd(Marshal.PtrToStringAnsi(name) ?? "?", 1); } catch { }
+            try { key = Marshal.PtrToStringAnsi(name); } catch { }
         }
+        if (n <= 4000 && key != null)
+        {
+            try { seenNames.TryAdd(key, 1); } catch { }
+        }
+
+        var isOutW = key == "OutWidth";
+        var isOutH = key == "OutHeight";
+        var isMaxW = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Max.Render.Width";
+        var isMaxH = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Max.Render.Height";
+        var isMinW = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Min.Render.Width";
+        var isMinH = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Min.Render.Height";
 
         var ret = getUiHook!.Original(parameter, name, out outValue);
 
-        var isOutW = NameEquals(name, Name_OutWidth);
-        var isOutH = NameEquals(name, Name_OutHeight);
-        var isMaxW = NameEquals(name, Name_DynMaxW);
-        var isMaxH = NameEquals(name, Name_DynMaxH);
-        var isMinW = NameEquals(name, Name_DynMinW);
-        var isMinH = NameEquals(name, Name_DynMinH);
         if (isOutW) Interlocked.Increment(ref outWHits);
         if (isOutH) Interlocked.Increment(ref outHHits);
         if (isMaxW || isMaxH || isMinW || isMinH) Interlocked.Increment(ref dynHits);
@@ -262,8 +276,8 @@ public sealed class NgxHook : IDisposable
             return ret;
 
         var original = getUiHook!.Original;
-        original(parameter, Marshal.UnsafeAddrOfPinnedArrayElement(Name_Width, 0), out var fullW);
-        original(parameter, Marshal.UnsafeAddrOfPinnedArrayElement(Name_Height, 0), out var fullH);
+        original(parameter, ptrWidth, out var fullW);
+        original(parameter, ptrHeight, out var fullH);
         lastFullW = fullW; lastFullH = fullH;
         if (fullW == 0 || fullH == 0) return ret;
 
@@ -310,6 +324,7 @@ public sealed class NgxHook : IDisposable
         setIHook?.Disable(); setIHook?.Dispose();
         foreach (var h in hooks) { try { h.Dispose(); } catch { } }
         hooks.Clear();
+        try { Marshal.FreeHGlobal(ptrWidth); Marshal.FreeHGlobal(ptrHeight); } catch { }
         Status = "已卸载";
     }
 }
