@@ -30,6 +30,9 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>锁定循环间隔（帧），越小越不容易被游戏覆盖，但太频繁影响性能。</summary>
     public int LockIntervalFrames { get; set; } = 10;
+
+    /// <summary>详细日志（写入 /xllog，调试用）。</summary>
+    public bool VerboseLog { get; set; } = false;
 }
 
 /// <summary>档位 → 渲染比例。FF14 的 3D 分辨率品质下限是 50%，故去掉超级性能(33%)。</summary>

@@ -14,7 +14,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxDynamicLock : IDisposable
 {
-    public const string Build = "dyn1";
+    public const string Build = "dyn2";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -36,18 +36,19 @@ public sealed class NgxDynamicLock : IDisposable
     private readonly object installLock = new();
     private bool scanned, disposed;
 
-    private int getUiHits, dynQueried, dynOverwritten;
+    private int getUiHits, subWHits, outWHits, dynOverwritten;
     private uint lastDynIn, lastDynOut;
     private string lastName = "";
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> dynNames = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> queried = new();
 
     public string Diagnostics =>
-        $"[NGX {Build}] GetUI={getUiHits} 动态参数命中={dynQueried} 改写={dynOverwritten} 函数={hookedGetUi.Count}\n" +
+        $"[NGX {Build}] GetUI={getUiHits} SubW命中={subWHits} OutW命中={outWHits} 改写={dynOverwritten} 函数={hookedGetUi.Count}\n" +
         $"最后: {lastName} {lastDynIn}->{lastDynOut}\n" +
-        $"动态参数: {string.Join(", ", System.Linq.Enumerable.Take(dynNames.Keys, 8))}";
+        $"真实分辨率: {(TryGetFullRes(out var tw, out var th) ? $"{tw}x{th}" : "读不到")}\n" +
+        $"查询到的参数: {string.Join(", ", System.Linq.Enumerable.Take(queried.Keys, 10))}";
 
     public string Status { get; private set; } = "未安装";
-    public bool IsActive => hookedGetUi.Count > 0 && dynQueried > 0;
+    public bool IsActive => hookedGetUi.Count > 0 && (subWHits > 0 || outWHits > 0);
 
     public NgxDynamicLock(Configuration config, IGameConfig gameConfig, IPluginLog log, IGameInteropProvider interop)
     {
@@ -157,26 +158,35 @@ public sealed class NgxDynamicLock : IDisposable
                     {
                         Interlocked.Increment(ref getUiHits);
                         var key = Marshal.PtrToStringAnsi(name) ?? "";
+                        if (getUiHits <= 4000 && !string.IsNullOrEmpty(key))
+                            queried.TryAdd(key, 1);
+
                         var ret = orig!(p, name, out outVal);
+                        if (!config.Enabled || ret != 1) return ret;
 
-                        // 只处理 DLSS 内部动态分辨率范围
-                        bool isDyn = key.StartsWith("DLSS.Get.Dynamic", StringComparison.OrdinalIgnoreCase) &&
-                                     (key.IndexOf("Render.Width", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                      key.IndexOf("Render.Height", StringComparison.OrdinalIgnoreCase) >= 0);
-                        if (!isDyn || !config.Enabled || ret != 1) return ret;
+                        // 反汇编证据：游戏用 SetUI/GetUI 的 DLSS.Render.Subrect.Dimensions.* 控制渲染尺寸，
+                        // 不用 DLSS.Get.Dynamic.*（实测命中0）。所以锁 subrect 尺寸。
+                        bool isSubW = key.Equals("DLSS.Render.Subrect.Dimensions.Width", StringComparison.OrdinalIgnoreCase);
+                        bool isSubH = key.Equals("DLSS.Render.Subrect.Dimensions.Height", StringComparison.OrdinalIgnoreCase);
+                        // 兼容老式 OutWidth
+                        bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
+                        bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
+                        if (!isSubW && !isSubH && !isOutW && !isOutH) return ret;
 
-                        dynNames.TryAdd(key, 1);
-                        Interlocked.Increment(ref dynQueried);
+                        // 基准必须是真实屏幕分辨率（IGameConfig），不能用被 DRS 污染的值
                         if (!TryGetFullRes(out var fw, out var fh)) return ret;
                         var pct = config.Preset.ScalePercent(config.CustomScalePercent);
-                        bool isW = key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0;
-                        bool isMin = key.IndexOf(".Min.", StringComparison.OrdinalIgnoreCase) >= 0;
-                        uint target = (uint)Math.Round((isW ? fw : fh) * pct / 100.0);
-                        if (isMin && target > 0) target -= 1; // min<max，防游戏关 DLSS
+                        bool isWidth = isSubW || isOutW;
+                        uint target = (uint)Math.Round((isWidth ? fw : fh) * pct / 100.0);
+                        if (target == 0) return ret;
 
+                        if (isSubW) Interlocked.Increment(ref subWHits);
+                        if (isOutW) Interlocked.Increment(ref outWHits);
                         lastDynIn = outVal; lastDynOut = target; lastName = key;
                         if (outVal != target) Interlocked.Increment(ref dynOverwritten);
                         outVal = target;
+                        if (config.VerboseLog && outVal != lastDynIn)
+                            log.Debug($"[FF14Dlss] {key} {lastDynIn}->{target} (full {fw}x{fh} {pct}%)");
                         return ret;
                     };
                     detours.Add(d);
