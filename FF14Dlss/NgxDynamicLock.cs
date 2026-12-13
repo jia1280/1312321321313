@@ -21,7 +21,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxDynamicLock : IDisposable
 {
-    public const string Build = "dyn7";
+    public const string Build = "dyn9";
 
     // 读取点特征：mov rax,[rbx+48] ; movss [rsp+40],xmm0
     private const string ReadSiteSignature = "48 8B 43 48 F3 0F 11 44 24 40";
@@ -38,7 +38,7 @@ public sealed class NgxDynamicLock : IDisposable
 
     private AsmHook? asmHook;
     private nint paramBlock;          // {uint width; uint height;}
-    private nint hitCounter;          // 桩执行次数
+    nint rbxSlot;                     // 保存游戏每帧的 rbx（DRS 状态对象）
     private bool scanned, disposed;
 
     private uint fullW, fullH;
@@ -48,13 +48,29 @@ public sealed class NgxDynamicLock : IDisposable
 
     private int ReadHits()
     {
-        try { return Marshal.ReadInt32(hitCounter); } catch { return -1; }
+        return 0;
+    }
+
+    private string Probe()
+    {
+        var rbx = rbxSlot == nint.Zero ? nint.Zero : Marshal.ReadIntPtr(rbxSlot);
+        if (rbx == nint.Zero) return "rbx 尚未捕获";
+        try
+        {
+            ulong v40 = (ulong)Marshal.ReadInt64(rbx + 0x40);
+            ulong v48 = (ulong)Marshal.ReadInt64(rbx + 0x48);
+            uint f28 = (uint)Marshal.ReadInt32(rbx + 0x28);
+            uint f2c = (uint)Marshal.ReadInt32(rbx + 0x2c);
+            return $"rbx=0x{rbx:X}\n  +0x40={(uint)(v40 & 0xFFFFFFFF)}x{(uint)(v40 >> 32)}\n  +0x48={(uint)(v48 & 0xFFFFFFFF)}x{(uint)(v48 >> 32)}\n  +0x28={BitConverter.Int32BitsToSingle((int)f28):F3} +0x2c={BitConverter.Int32BitsToSingle((int)f2c):F3}";
+        }
+        catch (Exception ex) { return "probe err: " + ex.Message; }
     }
 
     public string Diagnostics =>
-        $"[{Build}] hook={(asmHook != null ? "已装" : "未装")} site=0x{siteAddr:X} 目标={lastW}x{lastH}\n" +
+        $"[{Build}] hook={(asmHook != null ? "已装" : "未装")} site=0x{siteAddr:X}\n" +
         $"状态: {Status}\n" +
-        $"全分辨率={fullW}x{fullH} (读{fullResReads}次) 档位={config.Preset.ScalePercent(config.CustomScalePercent)}%";
+        $"全分辨率={fullW}x{fullH} 档位={config.Preset.ScalePercent(config.CustomScalePercent)}%\n" +
+        $"游戏结构体: {Probe()}";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => asmHook != null;
@@ -66,11 +82,11 @@ public sealed class NgxDynamicLock : IDisposable
         this.log = log;
         this.interop = interop;
         this.sigScanner = sigScanner;
-        paramBlock = Marshal.AllocHGlobal(8);
+        paramBlock = Marshal.AllocHGlobal(16);
         Marshal.WriteInt32(paramBlock, 0);
         Marshal.WriteInt32(paramBlock + 4, 0);
-        hitCounter = Marshal.AllocHGlobal(4);
-        Marshal.WriteInt32(hitCounter, 0);
+        rbxSlot = Marshal.AllocHGlobal(8);
+        Marshal.WriteIntPtr(rbxSlot, nint.Zero);
     }
 
     /// <summary>每帧刷新目标宽高，汇编桩每次都会读这个内存块。</summary>
@@ -145,15 +161,24 @@ public sealed class NgxDynamicLock : IDisposable
             {
                 0x50,             // push rax
                 0x52,             // push rdx
-                0x48, 0xB8,       // mov rax, imm64
+                0x48, 0xB8,       // mov rax, imm64 = rbxSlot
             };
+            code.AddRange(BitConverter.GetBytes((long)rbxSlot));
+            code.AddRange(new byte[]
+            {
+                0x48, 0x89, 0x18,       // mov [rax], rbx   (保存 rbx)
+                0x48, 0xB8,             // mov rax, imm64 = paramBlock
+            });
             code.AddRange(BitConverter.GetBytes((long)paramBlock));
             code.AddRange(new byte[]
             {
                 0x8B, 0x10,             // mov edx, [rax]
+                0x85, 0xD2,             // test edx, edx
+                0x74, 0x09,             // jz +9  (跳过 3 条写指令)
                 0x89, 0x53, 0x48,       // mov [rbx+0x48], edx
                 0x8B, 0x50, 0x04,       // mov edx, [rax+4]
                 0x89, 0x53, 0x4C,       // mov [rbx+0x4c], edx
+                // jz 跳到这里
                 0x5A,                   // pop rdx
                 0x58,                   // pop rax
             });
