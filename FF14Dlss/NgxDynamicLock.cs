@@ -21,7 +21,9 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxDynamicLock : IDisposable
 {
-    public const string Build = "dyn9";
+    public const string Build = "dyn10";
+    // true = 只读诊断（不写 [rbx+0x48]），用来确认游戏原值与画面是否正常
+    private const bool DiagnosticOnly = true;
 
     // 读取点特征：mov rax,[rbx+48] ; movss [rsp+40],xmm0
     private const string ReadSiteSignature = "48 8B 43 48 F3 0F 11 44 24 40";
@@ -67,9 +69,9 @@ public sealed class NgxDynamicLock : IDisposable
     }
 
     public string Diagnostics =>
-        $"[{Build}] hook={(asmHook != null ? "已装" : "未装")} site=0x{siteAddr:X}\n" +
+        $"[{Build}] hook={(asmHook != null ? "已装" : "未装")} 模式={(DiagnosticOnly ? "只读诊断" : "改写")} site=0x{siteAddr:X}\n" +
         $"状态: {Status}\n" +
-        $"全分辨率={fullW}x{fullH} 档位={config.Preset.ScalePercent(config.CustomScalePercent)}%\n" +
+        $"目标档位={config.Preset.ScalePercent(config.CustomScalePercent)}% 全分辨率={fullW}x{fullH}\n" +
         $"游戏结构体: {Probe()}";
 
     public string Status { get; private set; } = "未安装";
@@ -101,8 +103,11 @@ public sealed class NgxDynamicLock : IDisposable
         if (w == 0 || h == 0) return;
         if (w != lastW || h != lastH)
         {
-            Marshal.WriteInt32(paramBlock, (int)w);
-            Marshal.WriteInt32(paramBlock + 4, (int)h);
+            if (!DiagnosticOnly)
+            {
+                Marshal.WriteInt32(paramBlock, (int)w);
+                Marshal.WriteInt32(paramBlock + 4, (int)h);
+            }
             lastW = w; lastH = h;
             Interlocked.Increment(ref ticks);
         }
