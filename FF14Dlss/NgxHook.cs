@@ -16,7 +16,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
-    public const string Build = "v1.7";
+    public const string Build = "v1.8";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -230,16 +230,8 @@ public sealed class NgxHook : IDisposable
                             else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase) && value > fullH)
                                 Interlocked.Exchange(ref fullH, value);
 
-                            // 在源头改写游戏写入的 OutWidth/OutHeight —— 这是 DLSS 真正用的渲染目标尺寸
-                            if (config.Enabled)
-                            {
-                                uint fw = fullW, fh = fullH;
-                                var pct = config.Preset.ScalePercent(config.CustomScalePercent);
-                                bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
-                                bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
-                                if (isOutW && fw > 0) { value = (uint)Math.Round(fw * pct / 100.0); Interlocked.Increment(ref overwritten); setOutWNew = value; }
-                                else if (isOutH && fh > 0) { value = (uint)Math.Round(fh * pct / 100.0); Interlocked.Increment(ref overwritten); }
-                            }
+                            // v1.8: 不再改写 SetUI 写入值 —— 那会导致渲染纹理尺寸与 DLSS 读取区域不匹配，
+                            // 表现为“左上角被放大/闪烁”。只在 GetUI 读取端改写（DLSSTweaks 验证过的路子）。
                             setUIOrig!(p, name, value);
                         };
                         detours.Add(setUID);
