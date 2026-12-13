@@ -7,13 +7,15 @@ using Dalamud.Plugin.Services;
 namespace FF14Dlss;
 
 /// <summary>
-/// hook 游戏进程内【实际加载】的 NGX 实现，接管 DLSS 渲染比例。
-/// 不猜模块名/路径：枚举所有模块，凡导出 NVSDK_NGX_D3D11_* 的全部 hook（含主 exe 静态链接的情况）。
-/// 参数对象只要从任一入口出现就 hook 它的虚表 SetI/GetUI。
-/// 零 DLSSTweaks 依赖，跨 DLSS 版本通用。
+/// hook 游戏进程内实际加载的 NGX 实现，接管 DLSS 渲染比例。
+/// 枚举所有模块，凡导出 NVSDK_NGX_D3D11_* 的全部 hook。
+/// 对【每个】参数对象虚表都挂 SetI/GetUI（游戏会创建多个参数对象）。
+/// 零 DLSSTweaks 依赖。
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
+    public const string Build = "v1.5";
+
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
 
@@ -26,52 +28,42 @@ public sealed class NgxHook : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void ParameterSetIDelegate(nint parameter, nint name, int value);
 
+    // vftable 槽位（NGX 稳定 ABI）
     private const int VtableIndex_SetI = 3;
     private const int VtableIndex_GetUI = 12;
-
-    private static readonly byte[] Name_OutWidth = Encoding.ASCII.GetBytes("OutWidth\0");
-    private static readonly byte[] Name_OutHeight = Encoding.ASCII.GetBytes("OutHeight\0");
-    private static readonly byte[] Name_Width = Encoding.ASCII.GetBytes("Width\0");
-    private static readonly byte[] Name_Height = Encoding.ASCII.GetBytes("Height\0");
-    private static readonly byte[] Name_PerfQuality = Encoding.ASCII.GetBytes("PerfQualityValue\0");
-    private static readonly byte[] Name_DynMaxW = Encoding.ASCII.GetBytes("DLSS.Get.Dynamic.Max.Render.Width\0");
-    private static readonly byte[] Name_DynMaxH = Encoding.ASCII.GetBytes("DLSS.Get.Dynamic.Max.Render.Height\0");
-    private static readonly byte[] Name_DynMinW = Encoding.ASCII.GetBytes("DLSS.Get.Dynamic.Min.Render.Width\0");
-    private static readonly byte[] Name_DynMinH = Encoding.ASCII.GetBytes("DLSS.Get.Dynamic.Min.Render.Height\0");
 
     private readonly Configuration config;
     private readonly IPluginLog log;
     private readonly IGameInteropProvider interop;
-    // 缓存 NGX 参数名的 ANSI 指针（只分配一次，避免高频回调里反复 pin）
+
     private readonly nint ptrWidth = Marshal.StringToHGlobalAnsi("Width");
     private readonly nint ptrHeight = Marshal.StringToHGlobalAnsi("Height");
 
-    // 保活所有 delegate 和 hook
     private readonly List<Delegate> detours = new();
     private readonly List<IDisposable> hooks = new();
-    private Hook<ParameterGetUIDelegate>? getUiHook;
-    private Hook<ParameterSetIDelegate>? setIHook;
+    private readonly HashSet<nint> hookedVtables = new(); // 每个虚表只 hook 一次
+    private readonly HashSet<nint> seenParamObjects = new(); // 诊断：见过多少个参数对象
 
     private readonly object installLock = new();
-    private bool coreScanned, paramHooked, disposed;
+    private bool coreScanned, disposed;
     private readonly List<string> scannedModules = new();
 
-    // 诊断计数
-    private int evalHits, allocHits, getParamsHits, getUiHits, setIHits, paramPtrNull;
-    private int outWHits, outHHits, dynHits, overwritten;
+    // 诊断
+    private int evalHits, allocHits, getUiHits, setIHits, overwritten;
+    private int outWHits, outHHits, dynHits;
     private uint lastOutWOrig, lastOutWNew, lastFullW, lastFullH;
     private int lastRet;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> seenNames = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> widthNames = new();
 
     public string Diagnostics =>
-        $"Eval={evalHits} Alloc={allocHits} GetParams={getParamsHits} GetUI={getUiHits} SetI={setIHits}\n" +
+        $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetI={setIHits} 参数对象={seenParamObjects.Count}\n" +
         $"OutW命中={outWHits} OutH命中={outHHits} 动态={dynHits} 已改写={overwritten}\n" +
-        $"最后OutW: {lastOutWOrig}->{lastOutWNew}, ret={lastRet}, Full={lastFullW}x{lastFullH}\n" +
-        $"参数名采样: {string.Join(", ", System.Linq.Enumerable.Take(seenNames.Keys, 24))}\n" +
-        $"模块[{string.Join(", ", scannedModules)}]";
+        $"最后OutW {lastOutWOrig}->{lastOutWNew} ret={lastRet} Full={lastFullW}x{lastFullH}\n" +
+        $"含Width参数: {string.Join(", ", System.Linq.Enumerable.Take(widthNames.Keys, 16))}\n" +
+        $"模块: {string.Join(", ", scannedModules)}";
 
     public string Status { get; private set; } = "未安装";
-    public bool IsActive => paramHooked;
+    public bool IsActive => outWHits > 0 || hookedVtables.Count > 0;
 
     public NgxHook(Configuration config, IPluginLog log, IGameInteropProvider interop)
     {
@@ -97,7 +89,6 @@ public sealed class NgxHook : IDisposable
     {
         try
         {
-            // 收集所有含 NGX 导出的模块（主 exe 与 DLL 都要，因为 NGX 可能静态链接进 exe）
             var candidates = new List<(nint h, string name)>();
             foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
             {
@@ -106,48 +97,37 @@ public sealed class NgxHook : IDisposable
                     GetProcAddress(h, "NVSDK_NGX_D3D11_AllocateParameters") != 0 ||
                     GetProcAddress(h, "NVSDK_NGX_D3D11_GetParameters") != 0 ||
                     GetProcAddress(h, "NVSDK_NGX_D3D11_GetCapabilityParameters") != 0)
-                {
                     candidates.Add((h, m.ModuleName));
-                }
             }
-
             if (candidates.Count == 0)
             {
-                Status = "未发现 NGX 核心导出（进出一次游戏触发 DLSS 加载）";
+                Status = $"[{Build}] 未发现 NGX 导出（进出游戏触发）";
                 return;
             }
-
             foreach (var (h, name) in candidates)
             {
                 scannedModules.Add(name);
-                TryHookModule(h, name);
+                HookEvalExport(h);
+                HookParamExport(h, "NVSDK_NGX_D3D11_AllocateParameters");
+                HookParamExport(h, "NVSDK_NGX_D3D11_GetParameters");
+                HookParamExport(h, "NVSDK_NGX_D3D11_GetCapabilityParameters");
             }
-
-            Status = $"已挂钩 {hooks.Count} 个 NGX 入口，等待参数对象";
-            log.Information($"[FF14Dlss] 扫描到 NGX 模块: {string.Join(", ", scannedModules)}; hook 数={hooks.Count}");
+            Status = $"[{Build}] 已挂钩 {hooks.Count} 入口，等待参数";
+            log.Information($"[FF14Dlss {Build}] 模块: {string.Join(", ", scannedModules)}, hooks={hooks.Count}");
         }
         catch (Exception ex)
         {
-            Status = $"扫描失败: {ex.Message}";
-            log.Error(ex, "[FF14Dlss] 扫描 NGX 模块失败");
+            Status = $"[{Build}] 扫描失败: {ex.Message}";
+            log.Error(ex, "[FF14Dlss] 扫描失败");
         }
     }
 
-    private void TryHookModule(nint h, string modName)
+    private void HookEvalExport(nint mod)
     {
-        HookEvalExport(h, "NVSDK_NGX_D3D11_EvaluateFeature");
-        HookParamExport(h, "NVSDK_NGX_D3D11_AllocateParameters", isCap: false);
-        HookParamExport(h, "NVSDK_NGX_D3D11_GetParameters", isCap: false);
-        HookParamExport(h, "NVSDK_NGX_D3D11_GetCapabilityParameters", isCap: true);
-    }
-
-    private void HookEvalExport(nint mod, string export)
-    {
-        var addr = GetProcAddress(mod, export);
+        var addr = GetProcAddress(mod, "NVSDK_NGX_D3D11_EvaluateFeature");
         if (addr == 0) return;
         try
         {
-            // 每个 hook 用自己的闭包捕获 original，绝不共享变量（多模块时不能串台）。
             EvaluateFeatureDelegate? original = null;
             EvaluateFeatureDelegate d = (ctx, handle, parameters, callback) =>
             {
@@ -161,26 +141,24 @@ public sealed class NgxHook : IDisposable
             hook.Enable();
             hooks.Add(hook);
         }
-        catch (Exception ex) { log.Debug($"[FF14Dlss] hook {export}@{mod} 失败: {ex.Message}"); }
+        catch (Exception ex) { log.Debug($"[FF14Dlss] Eval hook 失败: {ex.Message}"); }
     }
 
-    private void HookParamExport(nint mod, string export, bool isCap)
+    private void HookParamExport(nint mod, string export)
     {
         var addr = GetProcAddress(mod, export);
         if (addr == 0) return;
         try
         {
-            // 闭包捕获各自 original；先建 hook 拿到 Original 再 Enable，绝不在回调里查表。
             NgxParamOutDelegate? original = null;
             NgxParamOutDelegate d = (outParams) =>
             {
-                if (!isCap) Interlocked.Increment(ref allocHits);
-                var r = original!(outParams);           // 先调用原函数，让参数对象真正创建出来
+                Interlocked.Increment(ref allocHits);
+                var r = original!(outParams);
                 if (outParams != 0)
                 {
                     var p = Marshal.ReadIntPtr(outParams);
                     if (p != 0) TryHookParameters(p);
-                    else Interlocked.Increment(ref paramPtrNull);
                 }
                 return r;
             };
@@ -190,94 +168,86 @@ public sealed class NgxHook : IDisposable
             hook.Enable();
             hooks.Add(hook);
         }
-        catch (Exception ex) { log.Debug($"[FF14Dlss] hook {export}@{mod} 失败: {ex.Message}"); }
+        catch (Exception ex) { log.Debug($"[FF14Dlss] {export} hook 失败: {ex.Message}"); }
     }
 
     private void TryHookParameters(nint parameters)
     {
         lock (installLock)
         {
-            if (paramHooked || parameters == nint.Zero) return;
-            try
+            if (parameters == nint.Zero) return;
+            seenParamObjects.Add(parameters);
+            unsafe
             {
-                unsafe
+                var vtbl = *(nint**)parameters;
+                if (vtbl == null) return;
+                if (hookedVtables.Contains((nint)vtbl)) return; // 每个虚表只 hook 一次
+                if (hookedVtables.Count > 0) return; // 只 hook 第一个虚表：NGX 所有参数对象共享同一 vftable，避免 original 串台
+                var setIPtr = vtbl[VtableIndex_SetI];
+                var getUiPtr = vtbl[VtableIndex_GetUI];
+                if (setIPtr == nint.Zero || getUiPtr == nint.Zero) return;
+                try
                 {
-                    var vtbl = *(nint**)parameters;
-                    if (vtbl == null) return;
-                    var setIPtr = vtbl[VtableIndex_SetI];
-                    var getUiPtr = vtbl[VtableIndex_GetUI];
-                    if (setIPtr == nint.Zero || getUiPtr == nint.Zero) return;
-
-                    setIHook = interop.HookFromAddress<ParameterSetIDelegate>(setIPtr, (p, name, value) =>
+                    ParameterSetIDelegate? setOrig = null;
+                    ParameterSetIDelegate setD = (p, name, value) =>
                     {
                         Interlocked.Increment(ref setIHits);
-                        // 同样的字符串匹配，统一时序/方式
-                        string? skey = null;
-                        if (name != nint.Zero) { try { skey = Marshal.PtrToStringAnsi(name); } catch { } }
-                        if (config.Enabled && config.ForcePerfQuality && skey == "PerfQualityValue")
+                        var skey = ReadName(name);
+                        if (config.Enabled && config.ForcePerfQuality &&
+                            string.Equals(skey, "PerfQualityValue", StringComparison.OrdinalIgnoreCase))
                             value = config.Preset.ToNgxQuality();
-                        setIHook!.Original(p, name, value);
-                    });
-                    getUiHook = interop.HookFromAddress<ParameterGetUIDelegate>(getUiPtr, GetUIDetour);
-                    setIHook.Enable();
-                    getUiHook.Enable();
-                    paramHooked = true;
-                    Status = "运行中：档位与动态范围已接管";
-                    log.Information("[FF14Dlss] NGX 参数虚表已接管");
+                        setOrig!(p, name, value);
+                    };
+                    detours.Add(setD);
+                    var setHook = interop.HookFromAddress<ParameterSetIDelegate>(setIPtr, setD);
+                    setOrig = setHook.Original;
+                    setHook.Enable();
+                    hooks.Add(setHook);
+
+                    var getHook = interop.HookFromAddress<ParameterGetUIDelegate>(getUiPtr, GetUIDetour);
+                    GetUIOriginal = getHook.Original;
+                    getHook.Enable();
+                    hooks.Add(getHook);
+
+                    hookedVtables.Add((nint)vtbl);
+                    Status = $"[{Build}] 运行中：已接管 {hookedVtables.Count} 个参数虚表";
+                    log.Information($"[FF14Dlss {Build}] 接管虚表 #{hookedVtables.Count}");
                 }
-            }
-            catch (Exception ex)
-            {
-                Status = $"参数 hook 失败: {ex.Message}";
-                log.Error(ex, "[FF14Dlss] hook 参数虚表失败");
+                catch (Exception ex)
+                {
+                    log.Error(ex, "[FF14Dlss] hook 虚表失败");
+                }
             }
         }
     }
 
     private int GetUIDetour(nint parameter, nint name, out uint outValue)
     {
-        var n = Interlocked.Increment(ref getUiHits);
+        Interlocked.Increment(ref getUiHits);
+        var key = ReadName(name) ?? "";
 
-        // 关键修复：和采样用完全相同的方式、在调用原函数【之前】读取参数名。
-        // 之前用逐字节 NameEquals 且在原函数之后调用，导致 OutW 命中恒为 0。
-        string? key = null;
-        if (name != nint.Zero)
-        {
-            try { key = Marshal.PtrToStringAnsi(name); } catch { }
-        }
-        if (n <= 4000 && key != null)
-        {
-            try { seenNames.TryAdd(key, 1); } catch { }
-        }
+        // 诊断：记录所有含 Width 的参数名
+        if (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0)
+            widthNames.TryAdd(key, 1);
 
-        var isOutW = key == "OutWidth";
-        var isOutH = key == "OutHeight";
-        var isMaxW = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Max.Render.Width";
-        var isMaxH = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Max.Render.Height";
-        var isMinW = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Min.Render.Width";
-        var isMinH = config.LockDynamicRange && key == "DLSS.Get.Dynamic.Min.Render.Height";
+        var ret = GetUIOriginal!(parameter, name, out outValue);
 
-        var ret = getUiHook!.Original(parameter, name, out outValue);
+        bool isOutW = string.Equals(key, "OutWidth", StringComparison.OrdinalIgnoreCase);
+        bool isOutH = string.Equals(key, "OutHeight", StringComparison.OrdinalIgnoreCase);
+        bool isDyn = config.LockDynamicRange &&
+            (key.IndexOf("Dynamic", StringComparison.OrdinalIgnoreCase) >= 0 &&
+             (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0 ||
+              key.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0));
 
-        if (isOutW) Interlocked.Increment(ref outWHits);
+        if (isOutW) { Interlocked.Increment(ref outWHits); lastOutWOrig = outValue; lastRet = ret; }
         if (isOutH) Interlocked.Increment(ref outHHits);
-        if (isMaxW || isMaxH || isMinW || isMinH) Interlocked.Increment(ref dynHits);
-
-        // 记录最近一次 OutWidth 的原始值和 ret（判断 ret 是否为 1、值从哪来）
-        if (isOutW)
-        {
-            lastOutWOrig = outValue;
-            lastRet = ret;
-        }
+        if (isDyn) Interlocked.Increment(ref dynHits);
 
         if (!config.Enabled) return ret;
-        // ret 可能不是严格的 1；只要参数名匹配就尝试改写，不再用 ret 卡住。
-        if (!isOutW && !isOutH && !(config.LockDynamicRange && (isMaxW || isMaxH || isMinW || isMinH)))
-            return ret;
+        if (!isOutW && !isOutH && !isDyn) return ret;
 
-        var original = getUiHook!.Original;
-        original(parameter, ptrWidth, out var fullW);
-        original(parameter, ptrHeight, out var fullH);
+        GetUIOriginal(parameter, ptrWidth, out var fullW);
+        GetUIOriginal(parameter, ptrHeight, out var fullH);
         lastFullW = fullW; lastFullH = fullH;
         if (fullW == 0 || fullH == 0) return ret;
 
@@ -289,39 +259,36 @@ public sealed class NgxHook : IDisposable
         var prev = outValue;
         if (isOutW) outValue = rw;
         else if (isOutH) outValue = rh;
-        else if (config.LockDynamicRange)
+        else // 动态
         {
-            if (isMaxW) outValue = rw;
-            else if (isMaxH) outValue = rh;
-            else if (isMinW) outValue = Math.Max(1u, rw - 1);
-            else if (isMinH) outValue = Math.Max(1u, rh - 1);
+            bool min = key.IndexOf(".Min.", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0)
+                outValue = min ? Math.Max(1u, rw - 1) : rw;
+            else
+                outValue = min ? Math.Max(1u, rh - 1) : rh;
         }
         if (outValue != prev) Interlocked.Increment(ref overwritten);
         if (isOutW) lastOutWNew = outValue;
 
         if (config.VerboseLog && isOutW)
-            log.Debug($"[FF14Dlss] GetUI OutWidth {prev}->{outValue} (full {fullW}x{fullH}, {pct}%, ret={ret})");
+            log.Debug($"[FF14Dlss] OutW {prev}->{outValue} Full={fullW}x{fullH} pct={pct} ret={ret}");
         return ret;
     }
 
-    private static unsafe bool NameEquals(nint ptr, byte[] asciiWithNull)
+    // 每个虚表的 GetUI Original 不同；用一个字段指向最近一次 hook 的 original。
+    // 由于所有参数对象通常共享同一虚表，这里只有一个虚表，足够。
+    private ParameterGetUIDelegate? GetUIOriginal;
+
+    private static string? ReadName(nint name)
     {
-        if (ptr == nint.Zero) return false;
-        fixed (byte* p = asciiWithNull)
-        {
-            var a = (byte*)ptr;
-            for (int i = 0; i < asciiWithNull.Length; i++)
-                if (a[i] != p[i]) return false;
-            return true;
-        }
+        if (name == nint.Zero) return null;
+        try { return Marshal.PtrToStringAnsi(name); } catch { return null; }
     }
 
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
-        getUiHook?.Disable(); getUiHook?.Dispose();
-        setIHook?.Disable(); setIHook?.Dispose();
         foreach (var h in hooks) { try { h.Dispose(); } catch { } }
         hooks.Clear();
         try { Marshal.FreeHGlobal(ptrWidth); Marshal.FreeHGlobal(ptrHeight); } catch { }

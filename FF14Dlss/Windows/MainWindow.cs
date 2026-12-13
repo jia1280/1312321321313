@@ -25,7 +25,7 @@ public sealed class MainWindow : Window
     {
         var cfg = plugin.Configuration;
 
-        ImGui.TextColored(new System.Numerics.Vector4(0.4f, 0.8f, 1f, 1f), "FF14 DLSS 档位控制器");
+        ImGui.TextColored(new System.Numerics.Vector4(0.4f, 0.8f, 1f, 1f), $"FF14 DLSS 档位控制器  [{NgxHook.Build}]");
         ImGui.Separator();
         ImGui.TextWrapped("接管游戏传给 DLSS 的渲染比例，实现游戏内缺少的 性能/平衡/质量 档位，并强制常驻、解除动态分辨率。");
         ImGui.Spacing();
