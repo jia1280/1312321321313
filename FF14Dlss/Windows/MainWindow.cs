@@ -36,6 +36,7 @@ public sealed class MainWindow : Window
             : new System.Numerics.Vector4(1f, 0.7f, 0.3f, 1f);
         ImGui.TextColored(statusColor, $"状态: {plugin.Hook.Status}");
         ImGui.Text($"总开关: {(cfg.Enabled ? "开启" : "关闭")}  (/dlss on / /dlss off)");
+        ImGui.TextColored(new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f), $"档位比例: {cfg.Preset.ScalePercent(cfg.CustomScalePercent)}% / 强制档位: {(cfg.ForcePerfQuality ? "开" : "关")} / 锁动态: {(cfg.LockDynamicRange ? "开" : "关")}");
         ImGui.Spacing();
 
         var enabled = cfg.Enabled;
