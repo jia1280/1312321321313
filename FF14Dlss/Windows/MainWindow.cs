@@ -55,20 +55,6 @@ public sealed class MainWindow : Window
         }
         ImGui.Spacing();
 
-        // ===== 各档位比例 =====
-        if (ImGui.CollapsingHeader("各档位比例（高级·可单独微调）"))
-        {
-            ImGui.TextWrapped("默认所有档位锁同一比例。想恢复原生档位差异可分别设置。");
-            var chk = c.QualityLevelsEnabled;
-            if (ImGui.Checkbox("启用档位比例覆盖", ref chk)) { c.QualityLevelsEnabled = chk; plugin.ApplySettings(); }
-            ImGui.SameLine(); ImGui.TextDisabled("(关闭则 ForceDLAA 生效)");
-            RatioSlider("超级性能", c.UltraPerfRatio, v => c.UltraPerfRatio = v);
-            RatioSlider("性能", c.PerfRatio, v => c.PerfRatio = v);
-            RatioSlider("平衡", c.BalancedRatio, v => c.BalancedRatio = v);
-            RatioSlider("质量", c.QualityRatio, v => c.QualityRatio = v);
-            RatioSlider("超高画质", c.UltraQualityRatio, v => c.UltraQualityRatio = v);
-        }
-
         // ===== DLSS 效果 =====
         if (ImGui.CollapsingHeader("DLSS 效果设置"))
         {
@@ -118,11 +104,6 @@ public sealed class MainWindow : Window
         ImGui.TextDisabled("命令 /dlss 打开窗口 · 设置写入 dlsstweaks.ini 并热重载");
     }
 
-    private void RatioSlider(string label, float cur, Action<float> setter)
-    {
-        int pct = (int)Math.Round(cur * 100);
-        if (ImGui.SliderInt(label, ref pct, 0, 100)) setter(pct / 100f);
-    }
     private void TriCombo(string label, int cur, Action<int> setter)
     {
         var idx = TriToIndex(cur);

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Dalamud.Game.Config;
 using Dalamud.Plugin.Services;
 
 namespace FF14Dlss;
@@ -13,16 +14,18 @@ public sealed class DlssTweaksManager
     public const string Build = "v4.1";
     private readonly IPluginLog log;
     private readonly Configuration config;
+    private readonly IGameConfig gameConfig;
     private readonly string iniPath;
 
     public string Status { get; private set; } = "未初始化";
     public bool IsActive { get; private set; }
     public string Diagnostics => $"[{Build}] {iniPath}\n状态: {Status}";
 
-    public DlssTweaksManager(IPluginLog log, Configuration config, string gameDir)
+    public DlssTweaksManager(IPluginLog log, Configuration config, IGameConfig gameConfig, string gameDir)
     {
         this.log = log;
         this.config = config;
+        this.gameConfig = gameConfig;
         iniPath = Path.Combine(gameDir, "dlsstweaks.ini");
         Refresh();
     }
@@ -130,7 +133,13 @@ public sealed class DlssTweaksManager
             if (missing.Count > 0)
                 log.Warning($"[FF14Dlss] INI 缺少 {missing.Count} 个键: {string.Join(", ", missing)}");
 
-            Status = $"已同步：档位 {config.Preset.ScalePercent(config.CustomScalePercent)}%，全部设置已写入（工具热重载）";
+            // 同时写游戏原生 3D 分辨率品质：让游戏立即重建渲染目标（档位即时生效），
+            // DLSSTweaks 锁住动态范围后不会再慢慢降回去。
+            int pct = config.Preset.ScalePercent(config.CustomScalePercent);
+            try { gameConfig.Set(SystemConfigOption.GraphicsRezoScale, (uint)pct); }
+            catch (Exception ex) { log.Debug($"[FF14Dlss] 写 GraphicsRezoScale 失败: {ex.Message}"); }
+
+            Status = $"已同步：档位 {pct}%（INI + 游戏原生分辨率），即时生效";
             IsActive = true;
             log.Information($"[FF14Dlss] 已同步配置到 dlsstweaks.ini，档位={ratio}");
             return true;

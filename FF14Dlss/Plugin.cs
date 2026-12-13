@@ -13,6 +13,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
+    [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
 
     private const string CommandName = "/dlss";
 
@@ -28,7 +29,7 @@ public sealed class Plugin : IDalamudPlugin
 
         // 游戏目录 = ffxiv_dx11.exe 所在目录
         var exeDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule!.FileName) ?? "";
-        Tweaks = new DlssTweaksManager(Log, Configuration, exeDir);
+        Tweaks = new DlssTweaksManager(Log, Configuration, GameConfig, exeDir);
 
         mainWindow = new MainWindow(this);
         WindowSystem.AddWindow(mainWindow);
