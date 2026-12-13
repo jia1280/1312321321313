@@ -24,10 +24,11 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        MigrateConfig(Configuration);
 
         // 游戏目录 = ffxiv_dx11.exe 所在目录
         var exeDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule!.FileName) ?? "";
-        Tweaks = new DlssTweaksManager(Log, exeDir);
+        Tweaks = new DlssTweaksManager(Log, Configuration, exeDir);
 
         mainWindow = new MainWindow(this);
         WindowSystem.AddWindow(mainWindow);
@@ -52,23 +53,38 @@ public sealed class Plugin : IDalamudPlugin
         else mainWindow.Toggle();
     }
 
+    private void MigrateConfig(Configuration c)
+    {
+        if (c.Version >= 3) return;
+        // v2 -> v3：新枚举里 Custom=5 一致；迁移日志开关、修正比例
+        if (c.Preset > DlssPreset.Custom) c.Preset = DlssPreset.Balanced;
+        if (c.CustomScalePercent < 50 || c.CustomScalePercent > 100) c.CustomScalePercent = 58;
+        c.Version = 3;
+        Save();
+        Log.Information("[FF14Dlss] 配置已迁移到 v3");
+    }
+
     public void Save() => PluginInterface.SavePluginConfig(Configuration);
+
+    /// <summary>任何设置变更后调用：保存插件配置 + 全量同步到 dlsstweaks.ini + 热重载生效。</summary>
+    public void ApplySettings()
+    {
+        Save();
+        Tweaks.ApplyAll();
+    }
 
     public void ApplyPreset(DlssPreset preset)
     {
         Configuration.Preset = preset;
-        var pct = preset.ScalePercent(Configuration.CustomScalePercent);
-        Tweaks.ApplyScale(pct);
-        Save();
-        Log.Information($"[FF14Dlss] 切换到 {preset.DisplayName()}（{pct}%），已写入 INI");
+        ApplySettings();
+        Log.Information($"[FF14Dlss] 切换到 {preset.DisplayName()}（{preset.ScalePercent(Configuration.CustomScalePercent)}%）");
     }
 
     public void ApplyCustom(int percent)
     {
         Configuration.CustomScalePercent = percent;
         Configuration.Preset = DlssPreset.Custom;
-        Tweaks.ApplyScale(percent);
-        Save();
+        ApplySettings();
     }
 
     private void ToggleMainUi()
