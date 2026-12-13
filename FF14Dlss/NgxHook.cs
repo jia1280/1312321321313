@@ -14,7 +14,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
-    public const string Build = "v2.0";
+    public const string Build = "v2.1";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -49,14 +49,16 @@ public sealed class NgxHook : IDisposable
     // 诊断
     private int evalHits, getUiHits, setUiHits, setIHits, overwritten;
     private int outWHits, dynHits, widthReadHits;
-    private uint lastPrev, lastNew;
+    private uint lastPrev, lastNew, setSubWNew;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> queried = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> writtenWidthNames = new();
 
     public string Diagnostics =>
         $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetUI={setUiHits} 虚表={hookedVtables.Count}\n" +
         $"OutW命中={outWHits} 动态={dynHits} Width读取={widthReadHits} 改写={overwritten}\n" +
-        $"全分辨率缓存={fullW}x{fullH} 改写 {lastPrev}->{lastNew}\n" +
-        $"查询: {string.Join(", ", System.Linq.Enumerable.Take(queried.Keys, 18))}";
+        $"全分辨率缓存={fullW}x{fullH} SetUI改写SubW={setSubWNew} 改写={overwritten}\n" +
+        $"写入Width参数: {string.Join(", ", System.Linq.Enumerable.Take(writtenWidthNames.Keys, 16))}\n" +
+        $"查询: {string.Join(", ", System.Linq.Enumerable.Take(queried.Keys, 14))}";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => hookedVtables.Count > 0;
@@ -190,10 +192,33 @@ public sealed class NgxHook : IDisposable
                         {
                             Interlocked.Increment(ref setUiHits);
                             var key = ReadName(name) ?? "";
+
+                            // 记录所有写入的 Width 类参数（带值），确认 DLSS4 到底写哪个
+                            if (setUiHits <= 2000 &&
+                                (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 key.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0))
+                                writtenWidthNames.TryAdd($"{key}={value}", 1);
+
                             if (key.Equals("Width", StringComparison.OrdinalIgnoreCase) && value > fullW)
                                 Interlocked.Exchange(ref fullW, value);
                             else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase) && value > fullH)
                                 Interlocked.Exchange(ref fullH, value);
+
+                            // DLSS4 显式 subrect：改写游戏写入的渲染区域尺寸
+                            // 只有在用全局输出尺寸(2560/1440)写入时才按比例缩，避免缩放已缩放的值
+                            if (config.Enabled)
+                            {
+                                var pct = config.Preset.ScalePercent(config.CustomScalePercent);
+                                bool subW = key.Equals("DLSS.Render.Subrect.Dimensions.Width", StringComparison.OrdinalIgnoreCase);
+                                bool subH = key.Equals("DLSS.Render.Subrect.Dimensions.Height", StringComparison.OrdinalIgnoreCase);
+                                uint baseW = fullW > 0 ? fullW : 2560u;
+                                uint baseH = fullH > 0 ? fullH : 1440u;
+                                // 只改接近全分辨率的写入值（>80% 全分辨率），避免把已经缩放的值再缩
+                                if (subW && value >= baseW * 8 / 10)
+                                { value = (uint)Math.Round(baseW * pct / 100.0); Interlocked.Increment(ref overwritten); setSubWNew = value; }
+                                else if (subH && value >= baseH * 8 / 10)
+                                { value = (uint)Math.Round(baseH * pct / 100.0); Interlocked.Increment(ref overwritten); }
+                            }
                             setUIOrig!(p, name, value);
                         };
                         detours.Add(setUID);
