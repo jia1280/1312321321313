@@ -55,7 +55,17 @@ public sealed class NgxHook : IDisposable
 
     // 诊断计数
     private int evalHits, allocHits, getParamsHits, getUiHits, setIHits, paramPtrNull;
-    public string Diagnostics => $"Eval={evalHits} Alloc={allocHits} GetParams={getParamsHits} GetUI={getUiHits} SetI={setIHits} 空指针={paramPtrNull}\n模块[{string.Join(", ", scannedModules)}]";
+    private int outWHits, outHHits, dynHits, overwritten;
+    private uint lastOutWOrig, lastOutWNew, lastFullW, lastFullH;
+    private int lastRet;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> seenNames = new();
+
+    public string Diagnostics =>
+        $"Eval={evalHits} Alloc={allocHits} GetParams={getParamsHits} GetUI={getUiHits} SetI={setIHits}\n" +
+        $"OutW命中={outWHits} OutH命中={outHHits} 动态={dynHits} 已改写={overwritten}\n" +
+        $"最后OutW: {lastOutWOrig}->{lastOutWNew}, ret={lastRet}, Full={lastFullW}x{lastFullH}\n" +
+        $"参数名采样: {string.Join(", ", System.Linq.Enumerable.Take(seenNames.Keys, 24))}\n" +
+        $"模块[{string.Join(", ", scannedModules)}]";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => paramHooked;
@@ -220,9 +230,14 @@ public sealed class NgxHook : IDisposable
 
     private int GetUIDetour(nint parameter, nint name, out uint outValue)
     {
-        Interlocked.Increment(ref getUiHits);
+        var n = Interlocked.Increment(ref getUiHits);
+        // 低频采样参数名（只采前 4000 次，覆盖初始化阶段，之后零开销）
+        if (n <= 4000 && name != nint.Zero)
+        {
+            try { seenNames.TryAdd(Marshal.PtrToStringAnsi(name) ?? "?", 1); } catch { }
+        }
+
         var ret = getUiHook!.Original(parameter, name, out outValue);
-        if (!config.Enabled || ret != 1) return ret;
 
         var isOutW = NameEquals(name, Name_OutWidth);
         var isOutH = NameEquals(name, Name_OutHeight);
@@ -230,12 +245,26 @@ public sealed class NgxHook : IDisposable
         var isMaxH = NameEquals(name, Name_DynMaxH);
         var isMinW = NameEquals(name, Name_DynMinW);
         var isMinH = NameEquals(name, Name_DynMinH);
+        if (isOutW) Interlocked.Increment(ref outWHits);
+        if (isOutH) Interlocked.Increment(ref outHHits);
+        if (isMaxW || isMaxH || isMinW || isMinH) Interlocked.Increment(ref dynHits);
+
+        // 记录最近一次 OutWidth 的原始值和 ret（判断 ret 是否为 1、值从哪来）
+        if (isOutW)
+        {
+            lastOutWOrig = outValue;
+            lastRet = ret;
+        }
+
+        if (!config.Enabled) return ret;
+        // ret 可能不是严格的 1；只要参数名匹配就尝试改写，不再用 ret 卡住。
         if (!isOutW && !isOutH && !(config.LockDynamicRange && (isMaxW || isMaxH || isMinW || isMinH)))
             return ret;
 
         var original = getUiHook!.Original;
         original(parameter, Marshal.UnsafeAddrOfPinnedArrayElement(Name_Width, 0), out var fullW);
         original(parameter, Marshal.UnsafeAddrOfPinnedArrayElement(Name_Height, 0), out var fullH);
+        lastFullW = fullW; lastFullH = fullH;
         if (fullW == 0 || fullH == 0) return ret;
 
         var pct = config.Preset.ScalePercent(config.CustomScalePercent);
@@ -243,6 +272,7 @@ public sealed class NgxHook : IDisposable
         uint rh = (uint)Math.Round(fullH * pct / 100.0);
         if (rw == 0 || rh == 0) return ret;
 
+        var prev = outValue;
         if (isOutW) outValue = rw;
         else if (isOutH) outValue = rh;
         else if (config.LockDynamicRange)
@@ -252,9 +282,11 @@ public sealed class NgxHook : IDisposable
             else if (isMinW) outValue = Math.Max(1u, rw - 1);
             else if (isMinH) outValue = Math.Max(1u, rh - 1);
         }
+        if (outValue != prev) Interlocked.Increment(ref overwritten);
+        if (isOutW) lastOutWNew = outValue;
 
-        if (config.VerboseLog)
-            log.Debug($"[FF14Dlss] GetUI {Marshal.PtrToStringAnsi(name)}={outValue} (full {fullW}x{fullH}, {pct}%)");
+        if (config.VerboseLog && isOutW)
+            log.Debug($"[FF14Dlss] GetUI OutWidth {prev}->{outValue} (full {fullW}x{fullH}, {pct}%, ret={ret})");
         return ret;
     }
 
