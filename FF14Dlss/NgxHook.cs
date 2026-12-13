@@ -7,13 +7,9 @@ using Dalamud.Plugin.Services;
 namespace FF14Dlss;
 
 /// <summary>
-/// 直接 hook 游戏进程内【实际加载】的 NGX 核心 DLL，接管 DLSS 渲染比例。
-/// 不猜模块名、不猜路径：枚举进程所有模块，找到导出 NVSDK_NGX_D3D11_* 的那个就是核心，
-/// 无论你用什么工具把 DLL 映射/替换到哪、改成什么文件名都能 hook 到。
-///
-/// 拿到 NGX 参数对象后 hook 其虚表：
-///   SetI (idx3)  -> 强制 PerfQualityValue
-///   GetUI(idx12) -> OutWidth/OutHeight + 动态 min/max 按档位比例重算
+/// hook 游戏进程内【实际加载】的 NGX 实现，接管 DLSS 渲染比例。
+/// 不猜模块名/路径：枚举所有模块，凡导出 NVSDK_NGX_D3D11_* 的全部 hook（含主 exe 静态链接的情况）。
+/// 参数对象只要从任一入口出现就 hook 它的虚表 SetI/GetUI。
 /// 零 DLSSTweaks 依赖，跨 DLSS 版本通用。
 /// </summary>
 public sealed class NgxHook : IDisposable
@@ -21,9 +17,8 @@ public sealed class NgxHook : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
 
-    // NGX x64 签名（cdecl）
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate int NgxParamOutDelegate(nint outParameters);           // Allocate/Get/GetCapability
+    private delegate int NgxParamOutDelegate(nint outParameters);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int EvaluateFeatureDelegate(nint ctx, nint handle, nint parameters, nint callback);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -31,9 +26,8 @@ public sealed class NgxHook : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void ParameterSetIDelegate(nint parameter, nint name, int value);
 
-    // NVSDK_NGX_Parameter vftable 槽位（NGX SDK 稳定 ABI）
-    private const int VtableIndex_SetI = 3;   // 0x18
-    private const int VtableIndex_GetUI = 12; // 0x60
+    private const int VtableIndex_SetI = 3;
+    private const int VtableIndex_GetUI = 12;
 
     private static readonly byte[] Name_OutWidth = Encoding.ASCII.GetBytes("OutWidth\0");
     private static readonly byte[] Name_OutHeight = Encoding.ASCII.GetBytes("OutHeight\0");
@@ -49,20 +43,19 @@ public sealed class NgxHook : IDisposable
     private readonly IPluginLog log;
     private readonly IGameInteropProvider interop;
 
-    // delegate 保活
-    private readonly NgxParamOutDelegate allocDetour, getParamsDetour, getCapDetour;
-    private readonly EvaluateFeatureDelegate evalDetour;
-    private readonly ParameterGetUIDelegate getUiDetour;
-    private readonly ParameterSetIDelegate setIDetour;
-
-    private Hook<NgxParamOutDelegate>? allocHook, getParamsHook, getCapHook;
-    private Hook<EvaluateFeatureDelegate>? evalHook;
+    // 保活所有 delegate 和 hook
+    private readonly List<Delegate> detours = new();
+    private readonly List<IDisposable> hooks = new();
     private Hook<ParameterGetUIDelegate>? getUiHook;
     private Hook<ParameterSetIDelegate>? setIHook;
 
     private readonly object installLock = new();
-    private bool coreHooked, paramHooked, disposed;
-    private string coreModule = "";
+    private bool coreScanned, paramHooked, disposed;
+    private readonly List<string> scannedModules = new();
+
+    // 诊断计数
+    private int evalHits, allocHits, getParamsHits, getUiHits, setIHits, paramPtrNull;
+    public string Diagnostics => $"Eval={evalHits} Alloc={allocHits} GetParams={getParamsHits} GetUI={getUiHits} SetI={setIHits} 空指针={paramPtrNull}\n模块[{string.Join(", ", scannedModules)}]";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => paramHooked;
@@ -72,110 +65,119 @@ public sealed class NgxHook : IDisposable
         this.config = config;
         this.log = log;
         this.interop = interop;
-        allocDetour = AllocDetour;
-        getParamsDetour = GetParamsDetour;
-        getCapDetour = GetCapDetour;
-        evalDetour = EvalDetour;
-        getUiDetour = GetUIDetour;
-        setIDetour = SetIDetour;
     }
 
-    /// <summary>每帧调用：扫描进程模块，找到 NGX 核心并安装 hook。</summary>
     public void TryInstall()
     {
-        if (disposed || coreHooked) return;
+        if (disposed) return;
         lock (installLock)
         {
-            if (coreHooked) return;
-            nint alloc = 0, getp = 0, getcap = 0, eval = 0;
-            string found = "";
-            try
+            if (!coreScanned)
             {
-                foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
-                {
-                    var h = m.BaseAddress;
-                    var a = GetProcAddress(h, "NVSDK_NGX_D3D11_AllocateParameters");
-                    var g = GetProcAddress(h, "NVSDK_NGX_D3D11_GetParameters");
-                    var c = GetProcAddress(h, "NVSDK_NGX_D3D11_GetCapabilityParameters");
-                    var e = GetProcAddress(h, "NVSDK_NGX_D3D11_EvaluateFeature");
-                    if (a != 0 || g != 0 || c != 0 || e != 0)
-                    {
-                        alloc = a; getp = g; getcap = c; eval = e;
-                        found = $"{m.ModuleName} @ {m.FileName}";
-                        break;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Status = $"扫描模块失败: {ex.Message}";
-                return;
-            }
-
-            if (alloc == 0 && getp == 0 && getcap == 0 && eval == 0)
-            {
-                Status = "等待 NGX 核心 DLL 加载（进出一次游戏触发）";
-                return;
-            }
-
-            try
-            {
-                // EvaluateFeature 每帧调用，第三个参数直接就是 NGX 参数对象 —— 最可靠的拿取点。
-                if (eval != 0)
-                {
-                    evalHook = interop.HookFromAddress<EvaluateFeatureDelegate>(eval, evalDetour);
-                    evalHook.Enable();
-                }
-                if (alloc != 0)
-                {
-                    allocHook = interop.HookFromAddress<NgxParamOutDelegate>(alloc, allocDetour);
-                    allocHook.Enable();
-                }
-                if (getp != 0)
-                {
-                    getParamsHook = interop.HookFromAddress<NgxParamOutDelegate>(getp, getParamsDetour);
-                    getParamsHook.Enable();
-                }
-                if (getcap != 0)
-                {
-                    getCapHook = interop.HookFromAddress<NgxParamOutDelegate>(getcap, getCapDetour);
-                    getCapHook.Enable();
-                }
-                coreHooked = true;
-                coreModule = found;
-                Status = $"已挂钩 NGX 核心，等待参数对象：{found}";
-                log.Information($"[FF14Dlss] NGX hook 已安装: {found}");
-            }
-            catch (Exception ex)
-            {
-                Status = $"hook 失败: {ex.Message}";
-                log.Error(ex, "[FF14Dlss] 安装 NGX hook 失败");
+                coreScanned = true;
+                ScanAndHook();
             }
         }
     }
 
-    private int EvalDetour(nint ctx, nint handle, nint parameters, nint callback)
+    private void ScanAndHook()
     {
-        if (!paramHooked) TryHookParameters(parameters);
-        return evalHook!.Original(ctx, handle, parameters, callback);
+        try
+        {
+            // 收集所有含 NGX 导出的模块（主 exe 与 DLL 都要，因为 NGX 可能静态链接进 exe）
+            var candidates = new List<(nint h, string name)>();
+            foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
+            {
+                var h = m.BaseAddress;
+                if (GetProcAddress(h, "NVSDK_NGX_D3D11_EvaluateFeature") != 0 ||
+                    GetProcAddress(h, "NVSDK_NGX_D3D11_AllocateParameters") != 0 ||
+                    GetProcAddress(h, "NVSDK_NGX_D3D11_GetParameters") != 0 ||
+                    GetProcAddress(h, "NVSDK_NGX_D3D11_GetCapabilityParameters") != 0)
+                {
+                    candidates.Add((h, m.ModuleName));
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                Status = "未发现 NGX 核心导出（进出一次游戏触发 DLSS 加载）";
+                return;
+            }
+
+            foreach (var (h, name) in candidates)
+            {
+                scannedModules.Add(name);
+                TryHookModule(h, name);
+            }
+
+            Status = $"已挂钩 {hooks.Count} 个 NGX 入口，等待参数对象";
+            log.Information($"[FF14Dlss] 扫描到 NGX 模块: {string.Join(", ", scannedModules)}; hook 数={hooks.Count}");
+        }
+        catch (Exception ex)
+        {
+            Status = $"扫描失败: {ex.Message}";
+            log.Error(ex, "[FF14Dlss] 扫描 NGX 模块失败");
+        }
     }
-    private int AllocDetour(nint outParams)
+
+    private void TryHookModule(nint h, string modName)
     {
-        var r = allocHook!.Original(outParams);
-        if (outParams != 0) TryHookParameters(Marshal.ReadIntPtr(outParams));
-        return r;
+        HookEvalExport(h, "NVSDK_NGX_D3D11_EvaluateFeature");
+        HookParamExport(h, "NVSDK_NGX_D3D11_AllocateParameters", isCap: false);
+        HookParamExport(h, "NVSDK_NGX_D3D11_GetParameters", isCap: false);
+        HookParamExport(h, "NVSDK_NGX_D3D11_GetCapabilityParameters", isCap: true);
     }
-    private int GetParamsDetour(nint outParams)
+
+    private void HookEvalExport(nint mod, string export)
     {
-        var r = getParamsHook!.Original(outParams);
-        if (outParams != 0) TryHookParameters(Marshal.ReadIntPtr(outParams));
-        return r;
+        var addr = GetProcAddress(mod, export);
+        if (addr == 0) return;
+        try
+        {
+            // 每个 hook 用自己的闭包捕获 original，绝不共享变量（多模块时不能串台）。
+            EvaluateFeatureDelegate? original = null;
+            EvaluateFeatureDelegate d = (ctx, handle, parameters, callback) =>
+            {
+                Interlocked.Increment(ref evalHits);
+                if (parameters != 0) TryHookParameters(parameters);
+                return original!(ctx, handle, parameters, callback);
+            };
+            detours.Add(d);
+            var hook = interop.HookFromAddress<EvaluateFeatureDelegate>(addr, d);
+            original = hook.Original;
+            hook.Enable();
+            hooks.Add(hook);
+        }
+        catch (Exception ex) { log.Debug($"[FF14Dlss] hook {export}@{mod} 失败: {ex.Message}"); }
     }
-    private int GetCapDetour(nint outParams)
+
+    private void HookParamExport(nint mod, string export, bool isCap)
     {
-        var r = getCapHook!.Original(outParams);
-        if (outParams != 0) TryHookParameters(Marshal.ReadIntPtr(outParams));
-        return r;
+        var addr = GetProcAddress(mod, export);
+        if (addr == 0) return;
+        try
+        {
+            // 闭包捕获各自 original；先建 hook 拿到 Original 再 Enable，绝不在回调里查表。
+            NgxParamOutDelegate? original = null;
+            NgxParamOutDelegate d = (outParams) =>
+            {
+                if (!isCap) Interlocked.Increment(ref allocHits);
+                var r = original!(outParams);           // 先调用原函数，让参数对象真正创建出来
+                if (outParams != 0)
+                {
+                    var p = Marshal.ReadIntPtr(outParams);
+                    if (p != 0) TryHookParameters(p);
+                    else Interlocked.Increment(ref paramPtrNull);
+                }
+                return r;
+            };
+            detours.Add(d);
+            var hook = interop.HookFromAddress<NgxParamOutDelegate>(addr, d);
+            original = hook.Original;
+            hook.Enable();
+            hooks.Add(hook);
+        }
+        catch (Exception ex) { log.Debug($"[FF14Dlss] hook {export}@{mod} 失败: {ex.Message}"); }
     }
 
     private void TryHookParameters(nint parameters)
@@ -193,34 +195,34 @@ public sealed class NgxHook : IDisposable
                     var getUiPtr = vtbl[VtableIndex_GetUI];
                     if (setIPtr == nint.Zero || getUiPtr == nint.Zero) return;
 
-                    setIHook = interop.HookFromAddress<ParameterSetIDelegate>(setIPtr, setIDetour);
-                    getUiHook = interop.HookFromAddress<ParameterGetUIDelegate>(getUiPtr, getUiDetour);
+                    setIHook = interop.HookFromAddress<ParameterSetIDelegate>(setIPtr, (p, name, value) =>
+                    {
+                        Interlocked.Increment(ref setIHits);
+                        if (config.Enabled && config.ForcePerfQuality && NameEquals(name, Name_PerfQuality))
+                            value = config.Preset.ToNgxQuality();
+                        setIHook!.Original(p, name, value);
+                    });
+                    getUiHook = interop.HookFromAddress<ParameterGetUIDelegate>(getUiPtr, GetUIDetour);
                     setIHook.Enable();
                     getUiHook.Enable();
                     paramHooked = true;
-                    Status = $"运行中：档位与动态范围已接管（核心 {coreModule}）";
+                    Status = "运行中：档位与动态范围已接管";
                     log.Information("[FF14Dlss] NGX 参数虚表已接管");
                 }
             }
             catch (Exception ex)
             {
                 Status = $"参数 hook 失败: {ex.Message}";
-                log.Error(ex, "[FF14Dlss] hook NGX 参数虚表失败");
+                log.Error(ex, "[FF14Dlss] hook 参数虚表失败");
             }
         }
     }
 
-    private void SetIDetour(nint parameter, nint name, int value)
-    {
-        if (config.Enabled && config.ForcePerfQuality && NameEquals(name, Name_PerfQuality))
-            value = config.Preset.ToNgxQuality();
-        setIHook!.Original(parameter, name, value);
-    }
-
     private int GetUIDetour(nint parameter, nint name, out uint outValue)
     {
+        Interlocked.Increment(ref getUiHits);
         var ret = getUiHook!.Original(parameter, name, out outValue);
-        if (!config.Enabled || ret != 1) return ret; // NVSDK_NGX_Result_Success = 1
+        if (!config.Enabled || ret != 1) return ret;
 
         var isOutW = NameEquals(name, Name_OutWidth);
         var isOutH = NameEquals(name, Name_OutHeight);
@@ -228,8 +230,7 @@ public sealed class NgxHook : IDisposable
         var isMaxH = NameEquals(name, Name_DynMaxH);
         var isMinW = NameEquals(name, Name_DynMinW);
         var isMinH = NameEquals(name, Name_DynMinH);
-        if (!isOutW && !isOutH &&
-            !(config.LockDynamicRange && (isMaxW || isMaxH || isMinW || isMinH)))
+        if (!isOutW && !isOutH && !(config.LockDynamicRange && (isMaxW || isMaxH || isMinW || isMinH)))
             return ret;
 
         var original = getUiHook!.Original;
@@ -246,7 +247,6 @@ public sealed class NgxHook : IDisposable
         else if (isOutH) outValue = rh;
         else if (config.LockDynamicRange)
         {
-            // 动态范围锁定：max 固定到档位值，min 留 1px 差防止游戏因 min==max 关闭 DLSS。
             if (isMaxW) outValue = rw;
             else if (isMaxH) outValue = rh;
             else if (isMinW) outValue = Math.Max(1u, rw - 1);
@@ -276,10 +276,8 @@ public sealed class NgxHook : IDisposable
         disposed = true;
         getUiHook?.Disable(); getUiHook?.Dispose();
         setIHook?.Disable(); setIHook?.Dispose();
-        evalHook?.Disable(); evalHook?.Dispose();
-        allocHook?.Disable(); allocHook?.Dispose();
-        getParamsHook?.Disable(); getParamsHook?.Dispose();
-        getCapHook?.Disable(); getCapHook?.Dispose();
+        foreach (var h in hooks) { try { h.Dispose(); } catch { } }
+        hooks.Clear();
         Status = "已卸载";
     }
 }
