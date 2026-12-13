@@ -15,6 +15,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IFramework Framework { get; private set; } = null!;
     [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider Interop { get; private set; } = null!;
+    [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
 
     private const string CommandName = "/dlss";
 
@@ -30,7 +31,7 @@ public sealed class Plugin : IDalamudPlugin
         MigrateConfig(Configuration);
 
         Locker = new GraphicsConfigLock(Configuration, GameConfig, Log);
-        DynamicLock = new NgxDynamicLock(Configuration, GameConfig, Log, Interop);
+        DynamicLock = new NgxDynamicLock(Configuration, GameConfig, Log, Interop, SigScanner);
         mainWindow = new MainWindow(this);
         WindowSystem.AddWindow(mainWindow);
 
