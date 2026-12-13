@@ -7,110 +7,61 @@ using Dalamud.Plugin.Services;
 namespace FF14Dlss;
 
 /// <summary>
-/// 直接改游戏 DRS 状态里的渲染宽高，锁定 DLSS 渲染比例。
+/// 改 SetUI 写入的 OutWidth/OutHeight，锁定 DLSS 渲染纹理尺寸。
 ///
-/// 反汇编依据（ffxiv_dx11.exe，SetupDlss 的调用者 0x140375380-0x14037551C）：
-///   mov rax, [rbx+0x48]        ; 0x140375469 —— 64位打包值：低32=渲染宽，高32=渲染高
-///   mov [rsp+0x60], rax        ; 存进栈上的 settings 结构（settings+0x30）
-///   call SetupDlss(...)        ; SetupDlss 再 SetUI("DLSS.Render.Subrect.Dimensions.Width", ...)
+/// 依据：诊断抓到游戏每帧 SetUI 两组值 ——
+///   OutWidth=2560（全屏）、OutWidth=1485（实际渲染）
+/// 而 DLSS.Render.Subrect.* 是子区域描述（改它会错位，dyn2/dyn3 已验证）。
+/// 纹理是按 SetUI 的 OutWidth/OutHeight 建的，所以改这里能让
+/// 纹理尺寸 = DLSS 认知尺寸 = 目标值，三者一致，不错位也不随 DRS 波动。
 ///
-/// 关键：settings 只是栈副本，改它不影响纹理；必须改 [rbx+0x48] 这个源。
-/// 但 rbx 不在任何函数参数里，只能用汇编桩在读取点就地改写：
-///   AsmHook 于 0x140375469 执行前，把 [rbx+0x48]/[rbx+0x4c] 写成目标宽高。
-/// 这样游戏与 DLSS 拿到的渲染尺寸完全一致 —— 既不降比例，也不会纹理错位。
+/// vtable 槽位经反汇编确认：SetUI = idx4 (0x20)、GetUI = idx12 (0x60)。
 /// </summary>
 public sealed class NgxDynamicLock : IDisposable
 {
-    public const string Build = "dyn10";
-    // true = 只读诊断（不写 [rbx+0x48]），用来确认游戏原值与画面是否正常
-    private const bool DiagnosticOnly = true;
+    public const string Build = "dyn11";
 
-    // 读取点特征：mov rax,[rbx+48] ; movss [rsp+40],xmm0
-    private const string ReadSiteSignature = "48 8B 43 48 F3 0F 11 44 24 40";
-    private const long ReadSiteFallbackRva = 0x375469;
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern nint GetProcAddress(nint hModule, string lpProcName);
 
-    // SetupDlss 入口（备用：改栈副本）
-    private const long SetupDlssRva = 0x3784E0;
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int NgxParamOut(nint outParams);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int EvalDelegate(nint ctx, nint handle, nint parameters, nint cb);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetUIDelegate(nint p, nint name, uint val);
+
+    private const int VtableIndex_SetUI = 4;
 
     private readonly Configuration config;
     private readonly IGameConfig gameConfig;
     private readonly IPluginLog log;
     private readonly IGameInteropProvider interop;
-    private readonly ISigScanner sigScanner;
 
-    private AsmHook? asmHook;
-    private nint paramBlock;          // {uint width; uint height;}
-    nint rbxSlot;                     // 保存游戏每帧的 rbx（DRS 状态对象）
+    private readonly List<Delegate> detours = new();
+    private readonly List<IDisposable> hooks = new();
+    private readonly HashSet<nint> hookedSetUi = new();
+    private readonly object installLock = new();
     private bool scanned, disposed;
 
     private uint fullW, fullH;
-    private int fullResReads, ticks;
-    private uint lastW, lastH;
-    private nint siteAddr;
-
-    private int ReadHits()
-    {
-        return 0;
-    }
-
-    private string Probe()
-    {
-        var rbx = rbxSlot == nint.Zero ? nint.Zero : Marshal.ReadIntPtr(rbxSlot);
-        if (rbx == nint.Zero) return "rbx 尚未捕获";
-        try
-        {
-            ulong v40 = (ulong)Marshal.ReadInt64(rbx + 0x40);
-            ulong v48 = (ulong)Marshal.ReadInt64(rbx + 0x48);
-            uint f28 = (uint)Marshal.ReadInt32(rbx + 0x28);
-            uint f2c = (uint)Marshal.ReadInt32(rbx + 0x2c);
-            return $"rbx=0x{rbx:X}\n  +0x40={(uint)(v40 & 0xFFFFFFFF)}x{(uint)(v40 >> 32)}\n  +0x48={(uint)(v48 & 0xFFFFFFFF)}x{(uint)(v48 >> 32)}\n  +0x28={BitConverter.Int32BitsToSingle((int)f28):F3} +0x2c={BitConverter.Int32BitsToSingle((int)f2c):F3}";
-        }
-        catch (Exception ex) { return "probe err: " + ex.Message; }
-    }
+    private int fullResReads, setUiHits, outWHits, outHHits, rewritten;
+    private uint lastIn, lastOut;
+    private string lastName = "";
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> written = new();
 
     public string Diagnostics =>
-        $"[{Build}] hook={(asmHook != null ? "已装" : "未装")} 模式={(DiagnosticOnly ? "只读诊断" : "改写")} site=0x{siteAddr:X}\n" +
+        $"[{Build}] SetUI={setUiHits} OutW={outWHits} OutH={outHHits} 改写={rewritten} hooks={hookedSetUi.Count}\n" +
         $"状态: {Status}\n" +
-        $"目标档位={config.Preset.ScalePercent(config.CustomScalePercent)}% 全分辨率={fullW}x{fullH}\n" +
-        $"游戏结构体: {Probe()}";
+        $"最后: {lastName} {lastIn}->{lastOut}  目标={config.Preset.ScalePercent(config.CustomScalePercent)}%\n" +
+        $"全分辨率={fullW}x{fullH}  写入参数: {string.Join(", ", System.Linq.Enumerable.Take(written.Keys, 8))}";
 
     public string Status { get; private set; } = "未安装";
-    public bool IsActive => asmHook != null;
+    public bool IsActive => outWHits > 0 || outHHits > 0;
 
-    public NgxDynamicLock(Configuration config, IGameConfig gameConfig, IPluginLog log, IGameInteropProvider interop, ISigScanner sigScanner)
+    public NgxDynamicLock(Configuration config, IGameConfig gameConfig, IPluginLog log, IGameInteropProvider interop, ISigScanner _)
     {
         this.config = config;
         this.gameConfig = gameConfig;
         this.log = log;
         this.interop = interop;
-        this.sigScanner = sigScanner;
-        paramBlock = Marshal.AllocHGlobal(16);
-        Marshal.WriteInt32(paramBlock, 0);
-        Marshal.WriteInt32(paramBlock + 4, 0);
-        rbxSlot = Marshal.AllocHGlobal(8);
-        Marshal.WriteIntPtr(rbxSlot, nint.Zero);
-    }
-
-    /// <summary>每帧刷新目标宽高，汇编桩每次都会读这个内存块。</summary>
-    public void UpdateTarget()
-    {
-        if (disposed) return;
-        if (fullW == 0 || fullH == 0) RefreshFullRes();
-        if (fullW == 0 || fullH == 0) return;
-        var pct = config.Preset.ScalePercent(config.CustomScalePercent);
-        uint w = (uint)Math.Round(fullW * pct / 100.0);
-        uint h = (uint)Math.Round(fullH * pct / 100.0);
-        if (w == 0 || h == 0) return;
-        if (w != lastW || h != lastH)
-        {
-            if (!DiagnosticOnly)
-            {
-                Marshal.WriteInt32(paramBlock, (int)w);
-                Marshal.WriteInt32(paramBlock + 4, (int)h);
-            }
-            lastW = w; lastH = h;
-            Interlocked.Increment(ref ticks);
-        }
     }
 
     private void RefreshFullRes()
@@ -132,72 +83,119 @@ public sealed class NgxDynamicLock : IDisposable
     public void TryInstall()
     {
         if (disposed) return;
-        UpdateTarget();
+        if (fullW == 0 || fullH == 0) RefreshFullRes();
         if (scanned) return;
         scanned = true;
 
-        nint site = 0;
-        // 用 Dalamud 的 SigScanner 在全模块内查找（比手抄 51MB 更快更安全）
         try
         {
-            if (sigScanner.TryScanText(ReadSiteSignature, out var found) && found != nint.Zero)
-                site = found;
-        }
-        catch (Exception ex) { log.Warning($"[FF14Dlss] 特征码扫描异常: {ex.Message}"); }
-
-        if (site == nint.Zero)
-        {
-            var baseAddr = Process.GetCurrentProcess().MainModule!.BaseAddress;
-            site = (nint)(baseAddr + (nint)ReadSiteFallbackRva);
-            log.Warning($"[FF14Dlss] 特征码未命中，使用兜底地址 0x{site:X}");
-        }
-
-        try
-        {
-            // 直接构造机器码，避开 FASM 语法解析：
-            //   push rax / push rdx
-            //   mov rax, imm64(paramBlock)
-            //   mov edx, [rax]      ; width
-            //   mov [rbx+0x48], edx
-            //   mov edx, [rax+4]    ; height
-            //   mov [rbx+0x4c], edx
-            //   pop rdx / pop rax
-            var code = new List<byte>
+            foreach (ProcessModule m in Process.GetCurrentProcess().Modules)
             {
-                0x50,             // push rax
-                0x52,             // push rdx
-                0x48, 0xB8,       // mov rax, imm64 = rbxSlot
+                var h = m.BaseAddress;
+                if (GetProcAddress(h, "NVSDK_NGX_D3D11_EvaluateFeature") == 0 &&
+                    GetProcAddress(h, "NVSDK_NGX_D3D11_GetParameters") == 0) continue;
+                HookEval(h);
+                HookOut(h, "NVSDK_NGX_D3D11_AllocateParameters");
+                HookOut(h, "NVSDK_NGX_D3D11_GetParameters");
+                HookOut(h, "NVSDK_NGX_D3D11_GetCapabilityParameters");
+            }
+            Status = $"[{Build}] 已挂钩，等待 SetUI";
+            log.Information($"[FF14Dlss {Build}] 已装");
+        }
+        catch (Exception ex) { Status = $"安装失败: {ex.Message}"; log.Error(ex, "[FF14Dlss] 安装失败"); }
+    }
+
+    private void HookEval(nint mod)
+    {
+        var addr = GetProcAddress(mod, "NVSDK_NGX_D3D11_EvaluateFeature");
+        if (addr == 0) return;
+        try
+        {
+            EvalDelegate? orig = null;
+            EvalDelegate d = (ctx, handle, parameters, cb) =>
+            {
+                if (parameters != 0) TryHookSetUi(parameters);
+                return orig!(ctx, handle, parameters, cb);
             };
-            code.AddRange(BitConverter.GetBytes((long)rbxSlot));
-            code.AddRange(new byte[]
-            {
-                0x48, 0x89, 0x18,       // mov [rax], rbx   (保存 rbx)
-                0x48, 0xB8,             // mov rax, imm64 = paramBlock
-            });
-            code.AddRange(BitConverter.GetBytes((long)paramBlock));
-            code.AddRange(new byte[]
-            {
-                0x8B, 0x10,             // mov edx, [rax]
-                0x85, 0xD2,             // test edx, edx
-                0x74, 0x09,             // jz +9  (跳过 3 条写指令)
-                0x89, 0x53, 0x48,       // mov [rbx+0x48], edx
-                0x8B, 0x50, 0x04,       // mov edx, [rax+4]
-                0x89, 0x53, 0x4C,       // mov [rbx+0x4c], edx
-                // jz 跳到这里
-                0x5A,                   // pop rdx
-                0x58,                   // pop rax
-            });
-
-            asmHook = new AsmHook(site, code.ToArray(), "FF14Dlss.DrsLock", AsmHookBehaviour.ExecuteFirst);
-            asmHook.Enable();
-            siteAddr = site;
-            Status = $"[{Build}] 已注入渲染尺寸改写 @0x{site:X}";
-            log.Information($"[FF14Dlss {Build}] AsmHook OK @0x{site:X} bytes={code.Count}");
+            detours.Add(d);
+            var hook = interop.HookFromAddress<EvalDelegate>(addr, d);
+            orig = hook.Original; hook.Enable(); hooks.Add(hook);
         }
-        catch (Exception ex)
+        catch (Exception ex) { log.Debug($"[FF14Dlss] Eval hook 失败: {ex.Message}"); }
+    }
+
+    private void HookOut(nint mod, string export)
+    {
+        var addr = GetProcAddress(mod, export);
+        if (addr == 0) return;
+        try
         {
-            Status = $"AsmHook 失败: {ex.GetType().Name}: {ex.Message}";
-            log.Error(ex, "[FF14Dlss] AsmHook 安装失败");
+            NgxParamOut? orig = null;
+            NgxParamOut d = (outParams) =>
+            {
+                var r = orig!(outParams);
+                if (outParams != 0)
+                {
+                    var p = Marshal.ReadIntPtr(outParams);
+                    if (p != 0) TryHookSetUi(p);
+                }
+                return r;
+            };
+            detours.Add(d);
+            var hook = interop.HookFromAddress<NgxParamOut>(addr, d);
+            orig = hook.Original; hook.Enable(); hooks.Add(hook);
+        }
+        catch (Exception ex) { log.Debug($"[FF14Dlss] {export} hook 失败: {ex.Message}"); }
+    }
+
+    private void TryHookSetUi(nint parameters)
+    {
+        lock (installLock)
+        {
+            unsafe
+            {
+                var vtbl = *(nint**)parameters;
+                if (vtbl == null) return;
+                var setUi = vtbl[VtableIndex_SetUI];
+                if (setUi == nint.Zero || hookedSetUi.Contains(setUi)) return;
+                try
+                {
+                    SetUIDelegate? orig = null;
+                    SetUIDelegate d = (nint p, nint name, uint val) =>
+                    {
+                        Interlocked.Increment(ref setUiHits);
+                        var key = Marshal.PtrToStringAnsi(name) ?? "";
+                        if (setUiHits <= 4000 && !string.IsNullOrEmpty(key))
+                            written.TryAdd($"{key}={val}", 1);
+
+                        bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
+                        bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
+                        if (config.Enabled && (isOutW || isOutH) && fullW > 0 && fullH > 0)
+                        {
+                            var pct = config.Preset.ScalePercent(config.CustomScalePercent);
+                            uint target = (uint)Math.Round((isOutW ? fullW : fullH) * pct / 100.0);
+                            if (target > 0)
+                            {
+                                if (isOutW) Interlocked.Increment(ref outWHits);
+                                if (isOutH) Interlocked.Increment(ref outHHits);
+                                lastIn = val; lastOut = target; lastName = key;
+                                if (val != target) Interlocked.Increment(ref rewritten);
+                                val = target;
+                            }
+                        }
+                        orig!(p, name, val);
+                    };
+                    detours.Add(d);
+                    var hook = interop.HookFromAddress<SetUIDelegate>(setUi, d);
+                    orig = hook.Original;
+                    hook.Enable();
+                    hooks.Add(hook);
+                    hookedSetUi.Add(setUi);
+                    Status = $"[{Build}] 运行中：已接管 SetUI #{hookedSetUi.Count}";
+                    log.Information($"[FF14Dlss {Build}] SetUI 已接管 全分辨率={fullW}x{fullH}");
+                }
+                catch (Exception ex) { log.Debug($"[FF14Dlss] SetUI hook 失败: {ex.Message}"); }
+            }
         }
     }
 
@@ -205,9 +203,8 @@ public sealed class NgxDynamicLock : IDisposable
     {
         if (disposed) return;
         disposed = true;
-        try { asmHook?.Disable(); asmHook?.Dispose(); } catch { }
-        asmHook = null;
-        try { Marshal.FreeHGlobal(paramBlock); } catch { }
+        foreach (var h in hooks) { try { h.Dispose(); } catch { } }
+        hooks.Clear();
         Status = "已卸载";
     }
 }
