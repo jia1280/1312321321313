@@ -52,9 +52,9 @@ public sealed class NgxDynamicLock : IDisposable
     }
 
     public string Diagnostics =>
-        $"[{Build}] 桩执行={ReadHits()} asmHook={(asmHook != null ? "已装" : "未装")} 目标={lastW}x{lastH}\n" +
-        $"全分辨率={fullW}x{fullH} (读{fullResReads}次) 档位={config.Preset.ScalePercent(config.CustomScalePercent)}%\n" +
-        $"site=0x{siteAddr:X}";
+        $"[{Build}] hook={(asmHook != null ? "已装" : "未装")} site=0x{siteAddr:X} 目标={lastW}x{lastH}\n" +
+        $"状态: {Status}\n" +
+        $"全分辨率={fullW}x{fullH} (读{fullResReads}次) 档位={config.Preset.ScalePercent(config.CustomScalePercent)}%";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => asmHook != null;
@@ -133,34 +133,40 @@ public sealed class NgxDynamicLock : IDisposable
 
         try
         {
-            var asm = new[]
+            // 直接构造机器码，避开 FASM 语法解析：
+            //   push rax / push rdx
+            //   mov rax, imm64(paramBlock)
+            //   mov edx, [rax]      ; width
+            //   mov [rbx+0x48], edx
+            //   mov edx, [rax+4]    ; height
+            //   mov [rbx+0x4c], edx
+            //   pop rdx / pop rax
+            var code = new List<byte>
             {
-                "use64",
-                "push rax",
-                "push rdx",
-                // 计数
-                $"mov rax, 0x{hitCounter:X}",
-                "inc dword ptr [rax]",
-                // rax = paramBlock
-                $"mov rax, 0x{paramBlock:X}",
-                // 宽 -> [rbx+0x48]
-                "mov edx, dword ptr [rax]",
-                "mov dword ptr [rbx+0x48], edx",
-                // 高 -> [rbx+0x4c]
-                "mov edx, dword ptr [rax+4]",
-                "mov dword ptr [rbx+0x4c], edx",
-                "pop rdx",
-                "pop rax",
+                0x50,             // push rax
+                0x52,             // push rdx
+                0x48, 0xB8,       // mov rax, imm64
             };
-            asmHook = new AsmHook(site, asm, "FF14Dlss.DrsLock", AsmHookBehaviour.ExecuteFirst);
+            code.AddRange(BitConverter.GetBytes((long)paramBlock));
+            code.AddRange(new byte[]
+            {
+                0x8B, 0x10,             // mov edx, [rax]
+                0x89, 0x53, 0x48,       // mov [rbx+0x48], edx
+                0x8B, 0x50, 0x04,       // mov edx, [rax+4]
+                0x89, 0x53, 0x4C,       // mov [rbx+0x4c], edx
+                0x5A,                   // pop rdx
+                0x58,                   // pop rax
+            });
+
+            asmHook = new AsmHook(site, code.ToArray(), "FF14Dlss.DrsLock", AsmHookBehaviour.ExecuteFirst);
             asmHook.Enable();
             siteAddr = site;
             Status = $"[{Build}] 已注入渲染尺寸改写 @0x{site:X}";
-            log.Information($"[FF14Dlss {Build}] AsmHook OK @0x{site:X}");
+            log.Information($"[FF14Dlss {Build}] AsmHook OK @0x{site:X} bytes={code.Count}");
         }
         catch (Exception ex)
         {
-            Status = $"AsmHook 失败: {ex.Message}";
+            Status = $"AsmHook 失败: {ex.GetType().Name}: {ex.Message}";
             log.Error(ex, "[FF14Dlss] AsmHook 安装失败");
         }
     }
