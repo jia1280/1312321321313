@@ -16,7 +16,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
-    public const string Build = "v1.8";
+    public const string Build = "v1.9";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -63,13 +63,14 @@ public sealed class NgxHook : IDisposable
     private int lastRet;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> widthNames = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> setUiNames = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> allQueriedNames = new();
 
     public string Diagnostics =>
         $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetUI={setUiHits} SetI={setIHits}\n" +
         $"渲染W命中={renderWHits} 渲染H命中={renderHHits} BatchedW={batchedWHits} OutW={outWHits} 已改写={overwritten}\n" +
-        $"全分辨率={fullW}x{fullH} GetUI渲染W {lastRenderWOrig}->{lastRenderWNew} SetUI的OutW={setOutWNew}\n" +
-        $"读Width参数: {string.Join(", ", System.Linq.Enumerable.Take(widthNames.Keys, 12))}\n" +
-        $"写Width参数: {string.Join(", ", System.Linq.Enumerable.Take(setUiNames.Keys, 12))}";
+        $"实时全分辨率(GetUI Width)={lastFullW}x{lastFullH} 缓存全分辨率={fullW}x{fullH}\n" +
+        $"改写 {lastRenderWOrig}->{lastRenderWNew} ret={lastRet}\n" +
+        $"查询参数: {string.Join(", ", System.Linq.Enumerable.Take(allQueriedNames.Keys, 20))}";
 
     public string Status { get; private set; } = "未安装";
     public bool IsActive => renderWHits > 0 || outWHits > 0;
@@ -263,65 +264,65 @@ public sealed class NgxHook : IDisposable
     {
         Interlocked.Increment(ref getUiHits);
         var key = ReadName(name) ?? "";
-        if (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0)
-            widthNames.TryAdd(key, 1);
+
+        // 诊断：记录所有被查询的参数名（前若干次），看这游戏到底向 NGX 要什么
+        if (getUiHits <= 3000 && !string.IsNullOrEmpty(key))
+            allQueriedNames.TryAdd($"{key}={0}", 1);
 
         var ret = GetUIOriginal!(parameter, name, out outValue);
+        if (ret != 1) return ret; // NVSDK_NGX_Result_Success
 
-        // 目标：新版 subrect 渲染尺寸（主），batched tile（次），老式 OutWidth（兼容）
-        bool isRenderW = key.Equals("DLSS.Render.Subrect.Dimensions.Width", StringComparison.OrdinalIgnoreCase);
-        bool isRenderH = key.Equals("DLSS.Render.Subrect.Dimensions.Height", StringComparison.OrdinalIgnoreCase);
-        bool isBatchedW = key.Equals("DLSS.BatchedTile.Input.Width", StringComparison.OrdinalIgnoreCase);
-        bool isBatchedH = key.Equals("DLSS.BatchedTile.Input.Height", StringComparison.OrdinalIgnoreCase);
-        bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
-        bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
-        bool isDyn = config.LockDynamicRange &&
-            key.IndexOf("Dynamic", StringComparison.OrdinalIgnoreCase) >= 0 &&
-            (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0 ||
-             key.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0);
+        // ===== 逐行复刻 DLSSTweaks 的 GetUI 逻辑 =====
+        // isDynamicRes: 名字以 "DLSS.Get.Dynamic" 开头
+        bool isDynamic = key.StartsWith("DLSS.Get.Dynamic", StringComparison.OrdinalIgnoreCase);
+        const string dynW = "DLSS.Get.Dynamic.Max.Render.Width";
+        const string dynH = "DLSS.Get.Dynamic.Max.Render.Height";
+        const string dynMinW = "DLSS.Get.Dynamic.Min.Render.Width";
+        const string dynMinH = "DLSS.Get.Dynamic.Min.Render.Height";
 
-        if (isRenderW) { Interlocked.Increment(ref renderWHits); lastRenderWOrig = outValue; lastRet = ret; }
-        if (isRenderH) Interlocked.Increment(ref renderHHits);
-        if (isBatchedW || isBatchedH) Interlocked.Increment(ref batchedWHits);
-        if (isOutW) outWHits++;
-        if (isDyn) dynHits++;
+        // isOutWidth = "OutWidth" 或 (动态 && max/min width)
+        bool isOutWidth = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase) ||
+            (config.LockDynamicRange && isDynamic &&
+             (key.Equals(dynW, StringComparison.OrdinalIgnoreCase) ||
+              key.Equals(dynMinW, StringComparison.OrdinalIgnoreCase)));
+        bool isOutHeight = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase) ||
+            (config.LockDynamicRange && isDynamic &&
+             (key.Equals(dynH, StringComparison.OrdinalIgnoreCase) ||
+              key.Equals(dynMinH, StringComparison.OrdinalIgnoreCase)));
 
+        if (key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase)) outWHits++;
+        if (isDynamic && isOutWidth) dynHits++;
         if (!config.Enabled) return ret;
-        if (!isRenderW && !isRenderH && !isOutW && !isOutH && !isDyn) return ret;
-
-        // 全分辨率：优先用 SetUI 捕获的；没有则从 NGX 的 Width/Height 读
-        uint fw = fullW, fh = fullH;
-        if (fw == 0 || fh == 0)
-        {
-            GetUIOriginal(parameter, ptrWidth, out var rw0);
-            GetUIOriginal(parameter, ptrHeight, out var rh0);
-            if (fw == 0) fw = rw0;
-            if (fh == 0) fh = rh0;
-        }
-        lastFullW = fw; lastFullH = fh;
-        if (fw == 0 || fh == 0) return ret;
-
-        var pct = config.Preset.ScalePercent(config.CustomScalePercent);
-        uint tw = (uint)Math.Round(fw * pct / 100.0);
-        uint th = (uint)Math.Round(fh * pct / 100.0);
-        if (tw == 0 || th == 0) return ret;
+        if (!isOutWidth && !isOutHeight) return ret;
 
         var prev = outValue;
-        bool keyIsWidth = key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0;
-        if (isRenderW || isBatchedW || isOutW) outValue = tw;
-        else if (isRenderH || isBatchedH || isOutH) outValue = th;
-        else if (isDyn)
-        {
-            bool min = key.IndexOf(".Min.", StringComparison.OrdinalIgnoreCase) >= 0;
-            outValue = keyIsWidth
-                ? (min ? Math.Max(1u, tw - 1) : tw)
-                : (min ? Math.Max(1u, th - 1) : th);
-        }
-        if (outValue != prev) Interlocked.Increment(ref overwritten);
-        if (isRenderW) lastRenderWNew = outValue;
+        // 关键：全分辨率实时从 NGX 的 Width/Height 读（DLSSTweaks 原样）
+        GetUIOriginal(parameter, ptrWidth, out var targetW);
+        GetUIOriginal(parameter, ptrHeight, out var targetH);
+        lastFullW = targetW; lastFullH = targetH;
+        if (targetW == 0 || targetH == 0) return ret;
 
-        if (config.VerboseLog && (isRenderW || isOutW))
-            log.Debug($"[FF14Dlss] {key} {prev}->{outValue} full={fw}x{fh} pct={pct}");
+        var pct = config.Preset.ScalePercent(config.CustomScalePercent);
+        uint renderW = (uint)Math.Round(targetW * pct / 100.0);
+        uint renderH = (uint)Math.Round(targetH * pct / 100.0);
+
+        if (isOutWidth) outValue = renderW;
+        else if (isOutHeight) outValue = renderH;
+
+        // 动态最小值留 -1 偏移（DLSSTweaks dynamicResolutionMinOffset=-1）
+        if (isDynamic)
+        {
+            bool isMin = key.Equals(dynMinW, StringComparison.OrdinalIgnoreCase) ||
+                         key.Equals(dynMinH, StringComparison.OrdinalIgnoreCase);
+            if (isMin && outValue > 0)
+                outValue -= 1;
+        }
+
+        if (outValue != prev) Interlocked.Increment(ref overwritten);
+        lastRenderWOrig = prev; lastRenderWNew = outValue; lastRet = ret;
+
+        if (config.VerboseLog)
+            log.Debug($"[FF14Dlss] {key} {prev}->{outValue} full={targetW}x{targetH} pct={pct}");
         return ret;
     }
 
