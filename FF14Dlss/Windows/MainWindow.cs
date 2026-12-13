@@ -38,6 +38,9 @@ public sealed class MainWindow : Window
         ImGui.Text($"总开关: {(cfg.Enabled ? "开启" : "关闭")}  (/dlss on / /dlss off)");
         ImGui.TextColored(new System.Numerics.Vector4(0.6f, 0.6f, 0.6f, 1f), $"档位比例: {cfg.Preset.ScalePercent(cfg.CustomScalePercent)}%");
         ImGui.TextWrapped(plugin.Locker.Diagnostics);
+        ImGui.Separator();
+        ImGui.TextColored(new System.Numerics.Vector4(0.7f, 0.8f, 1f, 1f), "DLSS 内部动态范围锁定：");
+        ImGui.TextWrapped(plugin.DynamicLock.Diagnostics);
         ImGui.Spacing();
 
         var enabled = cfg.Enabled;
