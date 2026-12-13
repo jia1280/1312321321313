@@ -16,7 +16,7 @@ namespace FF14Dlss;
 /// </summary>
 public sealed class NgxHook : IDisposable
 {
-    public const string Build = "v1.6";
+    public const string Build = "v1.7";
 
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
     private static extern nint GetProcAddress(nint hModule, string lpProcName);
@@ -59,7 +59,7 @@ public sealed class NgxHook : IDisposable
     // 诊断
     private int evalHits, getUiHits, setUiHits, setIHits, overwritten;
     private int renderWHits, renderHHits, batchedWHits, outWHits, dynHits;
-    private uint lastRenderWOrig, lastRenderWNew, lastFullW, lastFullH;
+    private uint lastRenderWOrig, lastRenderWNew, lastFullW, lastFullH, setOutWNew;
     private int lastRet;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> widthNames = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> setUiNames = new();
@@ -67,7 +67,7 @@ public sealed class NgxHook : IDisposable
     public string Diagnostics =>
         $"[{Build}] Eval={evalHits} GetUI={getUiHits} SetUI={setUiHits} SetI={setIHits}\n" +
         $"渲染W命中={renderWHits} 渲染H命中={renderHHits} BatchedW={batchedWHits} OutW={outWHits} 已改写={overwritten}\n" +
-        $"全分辨率={fullW}x{fullH} 最后渲染W {lastRenderWOrig}->{lastRenderWNew} ret={lastRet}\n" +
+        $"全分辨率={fullW}x{fullH} GetUI渲染W {lastRenderWOrig}->{lastRenderWNew} SetUI的OutW={setOutWNew}\n" +
         $"读Width参数: {string.Join(", ", System.Linq.Enumerable.Take(widthNames.Keys, 12))}\n" +
         $"写Width参数: {string.Join(", ", System.Linq.Enumerable.Take(setUiNames.Keys, 12))}";
 
@@ -219,11 +219,27 @@ public sealed class NgxHook : IDisposable
                         {
                             Interlocked.Increment(ref setUiHits);
                             var key = ReadName(name) ?? "";
-                            if (key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                key.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0)
+                            bool isWidthKey = key.IndexOf("Width", StringComparison.OrdinalIgnoreCase) >= 0;
+                            bool isHeightKey = key.IndexOf("Height", StringComparison.OrdinalIgnoreCase) >= 0;
+                            if (isWidthKey || isHeightKey)
                                 setUiNames.TryAdd($"{key}={value}", 1);
-                            if (key.Equals("Width", StringComparison.OrdinalIgnoreCase)) Interlocked.Exchange(ref fullW, value);
-                            else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase)) Interlocked.Exchange(ref fullH, value);
+
+                            // 全分辨率：取最大值锁定，防止被渲染分辨率(1485/835)覆盖基准
+                            if (key.Equals("Width", StringComparison.OrdinalIgnoreCase) && value > fullW)
+                                Interlocked.Exchange(ref fullW, value);
+                            else if (key.Equals("Height", StringComparison.OrdinalIgnoreCase) && value > fullH)
+                                Interlocked.Exchange(ref fullH, value);
+
+                            // 在源头改写游戏写入的 OutWidth/OutHeight —— 这是 DLSS 真正用的渲染目标尺寸
+                            if (config.Enabled)
+                            {
+                                uint fw = fullW, fh = fullH;
+                                var pct = config.Preset.ScalePercent(config.CustomScalePercent);
+                                bool isOutW = key.Equals("OutWidth", StringComparison.OrdinalIgnoreCase);
+                                bool isOutH = key.Equals("OutHeight", StringComparison.OrdinalIgnoreCase);
+                                if (isOutW && fw > 0) { value = (uint)Math.Round(fw * pct / 100.0); Interlocked.Increment(ref overwritten); setOutWNew = value; }
+                                else if (isOutH && fh > 0) { value = (uint)Math.Round(fh * pct / 100.0); Interlocked.Increment(ref overwritten); }
+                            }
                             setUIOrig!(p, name, value);
                         };
                         detours.Add(setUID);
