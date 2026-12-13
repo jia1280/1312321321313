@@ -8,7 +8,7 @@ public sealed class MainWindow : Window
     private readonly Plugin plugin;
     private static readonly string[] PresetNames =
     {
-        "超级性能 (33%)", "性能 (50%)", "平衡 (58%)", "质量 (67%)", "超高画质 (77%)", "DLAA / 原生 (100%)", "自定义",
+        "性能 (50%，游戏下限)", "平衡 (58%)", "质量 (67%)", "超高画质 (77%)", "原生/DLAA (100%)", "自定义",
     };
 
     public MainWindow(Plugin plugin) : base("FF14 DLSS 控制器", ImGuiWindowFlags.AlwaysAutoResize)
@@ -60,13 +60,23 @@ public sealed class MainWindow : Window
         if (cfg.Preset == DlssPreset.Custom)
         {
             var pct = cfg.CustomScalePercent;
-            if (ImGui.SliderInt("自定义比例 %", ref pct, 25, 100))
+            if (ImGui.SliderInt("自定义比例 %", ref pct, 50, 100))
             {
                 cfg.CustomScalePercent = pct;
                 plugin.Save();
             }
         }
         ImGui.Spacing();
+
+        var noDyn = cfg.DisableDynamicResolution;
+        if (ImGui.Checkbox("关闭动态分辨率（固定比例，不随转视角变化）", ref noDyn))
+        { cfg.DisableDynamicResolution = noDyn; plugin.Save(); }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("写入 DynamicRezoType=0。这正是渲染比例一会高一会低的根源。");
+
+        var alwaysOn = cfg.ForceAlwaysOn;
+        if (ImGui.Checkbox("DLSS 始终启用（启用条件=一直启用）", ref alwaysOn))
+        { cfg.ForceAlwaysOn = alwaysOn; plugin.Save(); }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip("写入 DynamicRezoThreshold=0，让 DLSS 常驻，不依赖帧率触发。");
 
         ImGui.Separator();
         ImGui.TextColored(new System.Numerics.Vector4(1f, 0.85f, 0.4f, 1f), "提示：");

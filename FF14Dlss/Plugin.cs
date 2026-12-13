@@ -25,6 +25,7 @@ public sealed class Plugin : IDalamudPlugin
     public Plugin()
     {
         Configuration = PluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+        MigrateConfig(Configuration);
 
         Locker = new GraphicsConfigLock(Configuration, GameConfig, Log);
         mainWindow = new MainWindow(this);
@@ -51,6 +52,28 @@ public sealed class Plugin : IDalamudPlugin
         if (a.Equals("on", StringComparison.OrdinalIgnoreCase)) { Configuration.Enabled = true; Save(); }
         else if (a.Equals("off", StringComparison.OrdinalIgnoreCase)) { Configuration.Enabled = false; Save(); }
         else mainWindow.Toggle();
+    }
+
+    private void MigrateConfig(Configuration c)
+    {
+        // v1 -> v2: 去掉了超级性能(33%)，档位枚举整体前移一位。
+        if (c.Version < 2)
+        {
+            // 旧枚举: 0=超级性能,1=性能,2=平衡,3=质量,4=超高,5=DLAA,6=自定义
+            // 新枚举: 0=性能,1=平衡,2=质量,3=超高,4=DLAA,5=自定义
+            int old = (int)c.Preset;
+            c.Preset = old switch
+            {
+                0 => DlssPreset.Performance,   // 旧超级性能 -> 性能(游戏下限50)
+                6 => DlssPreset.Custom,
+                >= 5 => DlssPreset.DLAA,
+                _ => (DlssPreset)Math.Clamp(old - 1, 0, 4),
+            };
+            c.CustomScalePercent = Math.Clamp(c.CustomScalePercent, 50, 100);
+            c.Version = 2;
+            Save();
+            Log.Information("[FF14Dlss] 配置已迁移到 v2（去掉超级性能档，游戏下限50%）");
+        }
     }
 
     public void Save() => PluginInterface.SavePluginConfig(Configuration);

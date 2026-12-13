@@ -5,73 +5,64 @@ namespace FF14Dlss;
 /// <summary>插件配置，由 Dalamud 自动序列化到 pluginConfigs/FF14Dlss.json。</summary>
 public sealed class Configuration : IPluginConfiguration
 {
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 2;
 
-    /// <summary>是否启用接管，关闭后完全不干预 DLSS。</summary>
+    /// <summary>是否启用接管，关闭后完全不干预游戏配置。</summary>
     public bool Enabled { get; set; } = true;
 
-    /// <summary>选中的 DLSS 档位。</summary>
+    /// <summary>选中的档位。</summary>
     public DlssPreset Preset { get; set; } = DlssPreset.Balanced;
 
-    /// <summary>自定义渲染缩放百分比（25~100），仅 Preset=Custom 生效。</summary>
+    /// <summary>自定义渲染比例（50~100），仅 Preset=Custom 生效。</summary>
     public int CustomScalePercent { get; set; } = 58;
 
-    /// <summary>同时强制 PerfQualityValue 为所选档位（影响 DLSS 内部预设选择）。</summary>
-    public bool ForcePerfQuality { get; set; } = true;
+    /// <summary>关闭动态分辨率：固定渲染比例，不随移动/转视角跳变。</summary>
+    public bool DisableDynamicResolution { get; set; } = true;
 
-    /// <summary>同时锁定动态分辨率 min/max，防止游戏把比例拉回动态区间。</summary>
-    public bool LockDynamicRange { get; set; } = true;
+    /// <summary>DynamicRezoType 关闭值。FF14: 0=关闭动态, 1=开启动态。</summary>
+    public uint DynamicTypeOffValue { get; set; } = 0;
 
-    /// <summary>调试日志：每次覆盖输出到 /xllog（很吵，默认关）。</summary>
-    public bool VerboseLog { get; set; } = false;
+    /// <summary>固定启用条件为“始终”，让 DLSS 常驻。FF14 DynamicRezoThreshold。</summary>
+    public bool ForceAlwaysOn { get; set; } = true;
+
+    /// <summary>“始终启用”对应的阈值。0=一直启用（你截图里选的就是这个）。</summary>
+    public uint AlwaysOnThreshold { get; set; } = 0;
+
+    /// <summary>锁定循环间隔（帧），越小越不容易被游戏覆盖，但太频繁影响性能。</summary>
+    public int LockIntervalFrames { get; set; } = 10;
 }
 
-/// <summary>档位 → 每轴渲染缩放百分比。与你原来锁的 0.58=平衡一致。</summary>
+/// <summary>档位 → 渲染比例。FF14 的 3D 分辨率品质下限是 50%，故去掉超级性能(33%)。</summary>
 public enum DlssPreset
 {
-    UltraPerformance = 0, // 33%
-    Performance = 1,      // 50%
-    Balanced = 2,         // 58%
-    Quality = 3,          // 67%
-    UltraQuality = 4,     // 77%
-    DLAA = 5,             // 100%
-    Custom = 6,
+    Performance = 0,      // 50%  (游戏下限)
+    Balanced = 1,         // 58%
+    Quality = 2,          // 67%
+    UltraQuality = 3,     // 77%
+    DLAA = 4,             // 100%
+    Custom = 5,
 }
 
 public static class PresetExtensions
 {
-    /// <summary>NVSDK_NGX_PerfQuality_Value 枚举数值。</summary>
-    public static int ToNgxQuality(this DlssPreset preset) => preset switch
-    {
-        DlssPreset.UltraPerformance => 3, // UltraPerformance
-        DlssPreset.Performance => 0,      // MaxPerf
-        DlssPreset.Balanced => 1,         // Balanced
-        DlssPreset.Quality => 2,          // MaxQuality
-        DlssPreset.UltraQuality => 4,     // UltraQuality
-        DlssPreset.DLAA => 5,             // DLAA
-        _ => 1,
-    };
-
-    /// <summary>每轴渲染比例百分比：OutWidth = Width * pct/100。</summary>
+    /// <summary>每轴渲染比例百分比 = GraphicsRezoScale。</summary>
     public static int ScalePercent(this DlssPreset preset, int custom) => preset switch
     {
-        DlssPreset.UltraPerformance => 33,
         DlssPreset.Performance => 50,
         DlssPreset.Balanced => 58,
         DlssPreset.Quality => 67,
         DlssPreset.UltraQuality => 77,
         DlssPreset.DLAA => 100,
-        _ => Math.Clamp(custom, 25, 100),
+        _ => Math.Clamp(custom, 50, 100), // 游戏下限 50%
     };
 
     public static string DisplayName(this DlssPreset preset) => preset switch
     {
-        DlssPreset.UltraPerformance => "超级性能 (33%)",
-        DlssPreset.Performance => "性能 (50%)",
+        DlssPreset.Performance => "性能 (50%，游戏下限)",
         DlssPreset.Balanced => "平衡 (58%)",
         DlssPreset.Quality => "质量 (67%)",
         DlssPreset.UltraQuality => "超高画质 (77%)",
-        DlssPreset.DLAA => "DLAA / 原生 (100%)",
+        DlssPreset.DLAA => "原生/DLAA (100%)",
         _ => "自定义",
     };
 }
