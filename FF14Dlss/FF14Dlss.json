@@ -7,7 +7,7 @@
   "Tags": [ "dlss", "graphics", "performance" ],
   "CategoryTags": [ "graphics" ],
   "InternalName": "FF14Dlss",
-  "AssemblyVersion": "2.2.0.0",
+  "AssemblyVersion": "2.3.0.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "Testing": false,

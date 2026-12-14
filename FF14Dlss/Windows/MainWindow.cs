@@ -39,6 +39,14 @@ public sealed class MainWindow : Window
                 : new System.Numerics.Vector4(1f, 0.6f, 0.3f, 1f),
             plugin.Tweaks.IsActive ? "● 已接管（DLSSTweaks 热重载）" : "● 未就绪");
         ImGui.TextWrapped(plugin.Tweaks.Status);
+
+        // 实时分辨率锁定状态
+        var rl = plugin.ResolutionLocker;
+        ImGui.TextColored(rl.IsReady
+                ? new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f)
+                : new System.Numerics.Vector4(1f, 0.85f, 0.3f, 1f),
+            rl.IsReady ? $"● 实时锁定已生效（目标高 {rl.LastTargetHeight}）" : "● 实时锁定：未就绪");
+        ImGui.TextWrapped($"实时锁定状态: {rl.Status}");
         ImGui.Spacing();
 
         // ===== 档位主控制 =====

@@ -14,11 +14,13 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
     [PluginService] internal static IPluginLog Log { get; private set; } = null!;
     [PluginService] internal static IGameConfig GameConfig { get; private set; } = null!;
+    [PluginService] internal static IFramework Framework { get; private set; } = null!;
 
     private const string CommandName = "/dlss";
 
     public Configuration Configuration { get; }
     public DlssTweaksManager Tweaks { get; }
+    public RealtimeResolutionLocker ResolutionLocker { get; }
     public readonly WindowSystem WindowSystem = new("FF14Dlss");
     private readonly MainWindow mainWindow;
 
@@ -30,6 +32,7 @@ public sealed class Plugin : IDalamudPlugin
         // 游戏目录 = ffxiv_dx11.exe 所在目录
         var exeDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule!.FileName) ?? "";
         Tweaks = new DlssTweaksManager(Log, Configuration, GameConfig, exeDir);
+        ResolutionLocker = new RealtimeResolutionLocker(Log, Framework, Configuration);
 
         mainWindow = new MainWindow(this);
         WindowSystem.AddWindow(mainWindow);
@@ -72,6 +75,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         Save();
         Tweaks.ApplyAll();
+        // 实时锁定器会在下一帧自动应用新比例（每帧读 Configuration）
     }
 
     public void ApplyPreset(DlssPreset preset)
@@ -100,6 +104,7 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.OpenConfigUi -= ToggleMainUi;
         PluginInterface.UiBuilder.OpenMainUi -= ToggleMainUi;
         WindowSystem.RemoveAllWindows();
+        ResolutionLocker.Dispose();
         CommandManager.RemoveHandler(CommandName);
         Save();
     }
