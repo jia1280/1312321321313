@@ -3,12 +3,18 @@
     "Author": "YG",
     "Name": "FF14 DLSS Controller",
     "InternalName": "FF14Dlss",
-    "Punchline": "游戏内实时切换 DLSS 档位（性能/平衡/质量），改档立即生效无需重启。",
-    "Description": "游戏内实时切换 DLSS 档位并把 DLSSTweaks 全部设置项(效果/预设/兼容性)做成界面，改档即时热重载。需已安装 DLSSTweaks(winmm.dll)。命令 /dlss 打开。",
-    "Tags": [ "dlss", "graphics", "performance" ],
-    "CategoryTags": [ "graphics" ],
+    "Punchline": "给 FF14 的 DLSS 加上实时档位切换（性能/平衡/质量），锁定渲染比例，不依赖外部 DLL。",
+    "Description": "游戏内实时切换 DLSS 档位（性能/平衡/质量/原生），直接写游戏渲染目标字段锁定比例，纯内存操作零 hook，不依赖 DLSSTweaks/winmm。命令 /dlss 打开设置窗口。",
+    "Tags": [
+      "dlss",
+      "graphics",
+      "performance"
+    ],
+    "CategoryTags": [
+      "graphics"
+    ],
     "RepoUrl": "https://github.com/jia1280/1312321321313",
-    "AssemblyVersion": "2.3.0.0",
+    "AssemblyVersion": "3.0.0.0",
     "DalamudApiLevel": 15,
     "ApplicableVersion": "any",
     "IsHide": false,
