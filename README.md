@@ -9,8 +9,6 @@ FF14 卫月插件：给游戏内 DLSS 加上**性能 / 平衡 / 质量 / 超高 
 - 自选比例：性能 50% / 平衡 58% / 质量 67% / 超高 77% / 原生 100% / 自定义 50~100%
 - 纯内存写入，无 hook、无 DLL 注入，不崩游戏
 
-在线订阅地址 https://github.com/jia1280/FF14-DLSS-Controller/blob/master/repo/dalamudrepo.json
-
 ## 原理
 
 游戏每帧用 `ffxiv_dx11.exe` 里的一个字段（DRS 目标渲染高）来算渲染尺寸、更新纹理。插件通过 Windows API 读写游戏内存：
