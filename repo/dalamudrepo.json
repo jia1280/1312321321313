@@ -13,16 +13,16 @@
     "CategoryTags": [
       "graphics"
     ],
-    "RepoUrl": "https://github.com/jia1280/1312321321313",
+    "RepoUrl": "https://github.com/jia1280/FF14-DLSS-Controller",
     "AssemblyVersion": "3.0.0.0",
     "DalamudApiLevel": 15,
     "ApplicableVersion": "any",
     "IsHide": false,
     "IsTestingExclusive": false,
     "DownloadCount": 0,
-    "DownloadLinkInstall": "https://raw.githubusercontent.com/jia1280/1312321321313/master/repo/FF14Dlss/latest.zip",
-    "DownloadLinkTesting": "https://raw.githubusercontent.com/jia1280/1312321321313/master/repo/FF14Dlss/latest.zip",
-    "DownloadLinkUpdate": "https://raw.githubusercontent.com/jia1280/1312321321313/master/repo/FF14Dlss/latest.zip",
+    "DownloadLinkInstall": "https://raw.githubusercontent.com/jia1280/FF14-DLSS-Controller/master/repo/FF14Dlss/latest.zip",
+    "DownloadLinkTesting": "https://raw.githubusercontent.com/jia1280/FF14-DLSS-Controller/master/repo/FF14Dlss/latest.zip",
+    "DownloadLinkUpdate": "https://raw.githubusercontent.com/jia1280/FF14-DLSS-Controller/master/repo/FF14Dlss/latest.zip",
     "LastUpdate": 1734000001
   }
 ]

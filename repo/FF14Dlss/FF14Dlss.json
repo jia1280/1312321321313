@@ -3,7 +3,7 @@
   "Author": "YG",
   "Punchline": "给 FF14 的 DLSS 加上 性能/平衡/质量 档位选择，实时切换并锁定渲染比例，不依赖任何外部 DLL。",
   "Description": "游戏内实时切换 DLSS 档位（性能/平衡/质量/原生），直接写游戏渲染目标字段锁定比例，纯内存操作零 hook，不依赖 DLSSTweaks/winmm。命令 /dlss 打开设置窗口。",
-  "RepoUrl": "https://github.com/jia1280/1312321321313",
+  "RepoUrl": "https://github.com/jia1280/FF14-DLSS-Controller",
   "Tags": [
     "dlss",
     "graphics",

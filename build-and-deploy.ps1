@@ -31,4 +31,4 @@ Compress-Archive -Path (Join-Path $repo 'FF14Dlss.dll'), (Join-Path $repo 'FF14D
 
 Write-Host "==> 本地部署: $deploy" -ForegroundColor Green
 Write-Host "==> 在线包:   $repo\latest.zip" -ForegroundColor Green
-Write-Host '    提交后在线安装地址: https://raw.githubusercontent.com/jia1280/1312321321313/master/repo/FF14Dlss/latest.zip' -ForegroundColor Yellow
+Write-Host '    提交后在线安装地址: https://raw.githubusercontent.com/jia1280/FF14-DLSS-Controller/master/repo/FF14Dlss/latest.zip' -ForegroundColor Yellow
