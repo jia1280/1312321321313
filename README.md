@@ -23,8 +23,7 @@ FF14 卫月插件：给游戏内 DLSS 加上**性能 / 平衡 / 质量 / 超高 
 
 1. 在卫月（Dalamud）插件安装器里添加本仓库：
    `https://raw.githubusercontent.com/jia1280/FF14-DLSS-Controller/master/repo/dalamudrepo.json`
-2. 安装 **FF14 DLSS Controller**，装完即可使用
-3. 在游戏里开启 DLSS（画质提升形式 = NVIDIA DLSS）
+2. 安装 **FF14 DLSS Controller**，装完即可使用（需游戏内已开启 DLSS：画质提升形式 = NVIDIA DLSS）
 
 ## 使用
 
