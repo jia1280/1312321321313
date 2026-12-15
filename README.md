@@ -4,6 +4,8 @@
 
 **完全独立实现**——不依赖 `DLSSTweaksConfig`、`dlsstweaks.ini`、`winmm.dll` 或任何第三方文件。你换成 3.5.10 默认 DLL 或任何新版本 / 新模型 `nvngx_dlss.dll` 都能用。
 
+在线订阅地址 https://github.com/jia1280/FF14-DLSS-Controller/blob/master/repo/dalamudrepo.json
+
 ## 原理
 
 hook NVIDIA NGX 的标准 ABI（稳定接口，跨 DLSS 版本不变）：
