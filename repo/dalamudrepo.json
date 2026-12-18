@@ -14,7 +14,7 @@
       "graphics"
     ],
     "RepoUrl": "https://github.com/jia1280/FF14-DLSS-Controller",
-    "AssemblyVersion": "3.0.0.0",
+    "AssemblyVersion": "3.1.0.0",
     "DalamudApiLevel": 15,
     "ApplicableVersion": "any",
     "IsHide": false,

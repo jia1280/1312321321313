@@ -13,7 +13,7 @@
     "graphics"
   ],
   "InternalName": "FF14Dlss",
-  "AssemblyVersion": "3.0.0.0",
+  "AssemblyVersion": "3.1.0.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "Testing": false,
